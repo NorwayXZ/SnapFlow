@@ -582,6 +582,7 @@ final class ScrollControlPanel: NSPanel {
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false
+        self.acceptsMouseMovedEvents = true
     }
 
     override var canBecomeKey: Bool { false }
@@ -598,6 +599,120 @@ final class ScrollCaptureState: ObservableObject {
     @Published var previewImage: NSImage? = nil
 }
 
+private struct ScrollHoverActionButton: View {
+    let symbol: String
+    let label: String
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(Color.primary.opacity(isHovered ? 1.0 : 0.88))
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 5.5)
+            .background(isHovered ? Color.primary.opacity(0.11) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .strokeBorder(isHovered ? Color.primary.opacity(0.12) : Color.clear, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct ScrollCancelCircleButton: View {
+    let action: () -> Void
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(isHovered ? Color.red : Color.primary.opacity(0.75))
+                .frame(width: 28, height: 28)
+                .background(isHovered ? Color.red.opacity(0.15) : Color.primary.opacity(0.07))
+                .clipShape(Circle())
+                .scaleEffect(isHovered ? 1.05 : 1.0)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("取消长截图（Esc）")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct ScrollPrimaryCopyButton: View {
+    let action: () -> Void
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                Text("复制")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("↩")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(
+                LinearGradient(
+                    colors: isHovered
+                        ? [Color(red: 0.17, green: 0.77, blue: 0.40), Color(red: 0.12, green: 0.67, blue: 0.34)]
+                        : [Color(red: 0.14, green: 0.72, blue: 0.36), Color(red: 0.10, green: 0.62, blue: 0.31)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("结束并复制长截图（Enter）")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
 struct ScrollControlBarView: View {
     @ObservedObject var state: ScrollCaptureState
     let usesNativeGlassContainer: Bool
@@ -608,10 +723,10 @@ struct ScrollControlBarView: View {
     let onSaveDone: () -> Void
     let onCancel: () -> Void
 
-    private let cornerRadius: CGFloat = 16
+    private let cornerRadius: CGFloat = 18
 
     var body: some View {
-        let content = HStack(spacing: 8) {
+        let content = HStack(spacing: 6) {
             Circle()
                 .fill(state.isAutoScrolling ? Color.green : Color(red: 0.20, green: 0.62, blue: 1.0))
                 .frame(width: 8, height: 8)
@@ -625,7 +740,7 @@ struct ScrollControlBarView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .frame(minWidth: 138, alignment: .leading)
+            .frame(minWidth: 142, alignment: .leading)
 
             Button(action: onToggleAutoScroll) {
                 HStack(spacing: 4) {
@@ -636,45 +751,30 @@ struct ScrollControlBarView: View {
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(state.isAutoScrolling ? Color.orange : Color(red: 0.16, green: 0.52, blue: 0.96))
+                .padding(.vertical, 5.5)
+                .background(state.isAutoScrolling ? Color.orange : Color.accentColor)
                 .clipShape(Capsule())
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .help(state.isAutoScrolling ? "停止自动滚动" : "自动向下滚动拼接长图")
 
-            pillButton("贴图", symbol: "pin", action: onPinDone)
-            pillButton("OCR", symbol: "text.viewfinder", action: onOCRDone)
-            pillButton("保存", symbol: "square.and.arrow.down", action: onSaveDone)
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 0.75, height: 20)
+                .padding(.horizontal, 2)
 
-            Button(action: onCancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 26, height: 26)
-                    .background(Color.primary.opacity(0.09))
-                    .clipShape(Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("取消长截图（Esc）")
+            ScrollHoverActionButton(symbol: "pin", label: "贴桌面", helpText: "把长截图钉在桌面最上层", action: onPinDone)
+            ScrollHoverActionButton(symbol: "text.viewfinder", label: "识字", helpText: "离线提取长截图里的文字", action: onOCRDone)
+            ScrollHoverActionButton(symbol: "square.and.arrow.down", label: "保存", helpText: "保存长截图 PNG 到默认文件夹", action: onSaveDone)
 
-            Button(action: onCopyDone) {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .bold))
-                    Text("复制")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(red: 0.14, green: 0.68, blue: 0.34))
-                .clipShape(Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("结束并复制长截图（Enter）")
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 0.75, height: 20)
+                .padding(.horizontal, 2)
+
+            ScrollCancelCircleButton(action: onCancel)
+            ScrollPrimaryCopyButton(action: onCopyDone)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
@@ -687,7 +787,7 @@ struct ScrollControlBarView: View {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.45), Color.white.opacity(0.10), Color.white.opacity(0.24)],
+                                colors: [Color.white.opacity(0.46), Color.white.opacity(0.10), Color.white.opacity(0.24)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
@@ -705,24 +805,6 @@ struct ScrollControlBarView: View {
                         .allowsHitTesting(false)
                 )
         }
-    }
-
-    private func pillButton(_ label: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 3.5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(label)
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4.5)
-            .background(Color.primary.opacity(0.09))
-            .clipShape(Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -915,7 +997,7 @@ final class ScrollCaptureController {
             hostingView: ctrlHosting,
             to: ctrlPanel,
             contentSize: ctrlSize,
-            cornerRadius: 16
+            cornerRadius: 18
         )
         ctrlHosting.layoutSubtreeIfNeeded()
         let fit = ctrlHosting.fittingSize

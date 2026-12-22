@@ -36,27 +36,103 @@ enum AnnotationTool: String, CaseIterable, Identifiable {
         case .pen: return "pencil.tip"
         case .mosaic: return "checkerboard.rectangle"
         case .text: return "textformat"
-        case .step: return "1.circle.fill"
+        case .step: return "1.circle"
         case .highlight: return "highlighter"
-        case .spotlight: return "lightbulb.max"
+        case .spotlight: return "flashlight.on.fill"
         case .magnifier: return "plus.magnifyingglass"
         }
     }
 
-    var tooltip: String {
+    var activeSymbolName: String {
+        switch self {
+        case .step: return "1.circle.fill"
+        default: return symbolName
+        }
+    }
+
+    var shortName: String {
         switch self {
         case .none: return "调整选区"
-        case .rectangle: return "矩形（1）"
-        case .ellipse: return "椭圆（2）"
-        case .line: return "直线（3）"
-        case .arrow: return "箭头（4）"
-        case .pen: return "画笔（5）"
-        case .mosaic: return "马赛克 / 模糊（6）"
-        case .text: return "文字标注（T，快捷键 7）"
-        case .step: return "步骤序号（8）"
-        case .highlight: return "荧光笔（9）"
-        case .spotlight: return "聚光灯：框内高亮，框外压暗（0）"
-        case .magnifier: return "局部放大镜：拉圆放大细节 2×（M）"
+        case .rectangle: return "方框"
+        case .ellipse: return "圆圈"
+        case .line: return "直线"
+        case .arrow: return "箭头"
+        case .pen: return "画笔"
+        case .mosaic: return "打码"
+        case .text: return "文字"
+        case .step: return "序号"
+        case .highlight: return "荧光笔"
+        case .spotlight: return "聚光灯"
+        case .magnifier: return "放大镜"
+        }
+    }
+
+    var shortcutKey: String {
+        switch self {
+        case .none: return ""
+        case .rectangle: return "1"
+        case .ellipse: return "2"
+        case .line: return "3"
+        case .arrow: return "4"
+        case .pen: return "5"
+        case .mosaic: return "6"
+        case .text: return "7"
+        case .step: return "8"
+        case .highlight: return "9"
+        case .spotlight: return "0"
+        case .magnifier: return "M"
+        }
+    }
+
+    var plainDescription: String {
+        switch self {
+        case .none: return "拖动选区或挪动已有标注"
+        case .rectangle: return "拉出方框，圈出重点区域"
+        case .ellipse: return "拉出圆圈，标记细节位置"
+        case .line: return "拉出一条利落直线"
+        case .arrow: return "画指向箭头，突出说明"
+        case .pen: return "自由手绘涂鸦标记"
+        case .mosaic: return "拉框或涂抹，遮挡隐私信息"
+        case .text: return "点画面直接打字，写完可任意拖动"
+        case .step: return "点击画面自动标出 ① ② ③ 步骤号"
+        case .highlight: return "半透明荧光笔，像划重点一样"
+        case .spotlight: return "框内保持明亮，框外自动压暗"
+        case .magnifier: return "拉圆放大局部细节，做教程更清晰"
+        }
+    }
+
+    var tooltip: String {
+        if shortcutKey.isEmpty {
+            return "\(shortName)：\(plainDescription)"
+        }
+        return "\(shortName)：\(plainDescription)（快捷键 \(shortcutKey)）"
+    }
+
+    var tierControlTitle: String {
+        switch self {
+        case .text: return "字号"
+        case .mosaic: return "颗粒"
+        case .spotlight: return "压暗"
+        case .magnifier: return "倍率"
+        case .step: return "大小"
+        default: return "粗细"
+        }
+    }
+
+    var tierLabels: [String] {
+        switch self {
+        case .text, .step: return ["小", "中", "大"]
+        case .mosaic: return ["细", "中", "粗"]
+        case .spotlight: return ["浅暗", "适中", "深暗"]
+        case .magnifier: return ["1.8×", "2.2×", "3×"]
+        default: return ["细", "中", "粗"]
+        }
+    }
+
+    var usesTextTierPills: Bool {
+        switch self {
+        case .text, .mosaic, .spotlight, .magnifier: return true
+        default: return false
         }
     }
 
@@ -155,6 +231,7 @@ final class ScreenshotToolbarPanel: NSPanel {
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false
+        self.acceptsMouseMovedEvents = true
     }
 
     override var canBecomeKey: Bool { false }
@@ -201,6 +278,337 @@ final class ScreenshotToolbarState: ObservableObject {
     }
 }
 
+struct ToolbarHoverHint: Equatable {
+    let title: String
+    let detail: String
+    let shortcut: String?
+}
+
+private struct ToolbarDrawButton: View {
+    let tool: AnnotationTool?
+    let symbol: String
+    let isTextGlyph: Bool
+    let active: Bool
+    let disabled: Bool
+    let hint: ToolbarHoverHint
+    let helpText: String
+    @Binding var hoveredHint: ToolbarHoverHint?
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if isTextGlyph {
+                    Text("T")
+                        .font(.system(size: 14.5, weight: .bold, design: .serif))
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+                }
+            }
+            .foregroundStyle(foregroundColor)
+            .frame(width: 32, height: 28)
+            .background(backgroundFill)
+            .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 0.85)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(!disabled && isHovered ? 1.04 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(helpText)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if hovering && !disabled {
+                hoveredHint = hint
+            } else if hoveredHint == hint {
+                hoveredHint = nil
+            }
+        }
+    }
+
+    private var foregroundColor: Color {
+        if disabled { return Color.primary.opacity(0.24) }
+        if active { return Color.accentColor }
+        return Color.primary.opacity(isHovered ? 1.0 : 0.88)
+    }
+
+    private var backgroundFill: Color {
+        if disabled { return .clear }
+        if active { return Color.accentColor.opacity(isHovered ? 0.24 : 0.18) }
+        if isHovered { return Color.primary.opacity(0.11) }
+        return .clear
+    }
+
+    private var borderColor: Color {
+        if active { return Color.accentColor.opacity(0.45) }
+        if !disabled && isHovered { return Color.primary.opacity(0.12) }
+        return .clear
+    }
+}
+
+private struct ToolbarActionTile: View {
+    let symbol: String
+    let activeSymbol: String?
+    let label: String
+    let active: Bool
+    let hint: ToolbarHoverHint
+    let helpText: String
+    @Binding var hoveredHint: ToolbarHoverHint?
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    init(
+        symbol: String,
+        activeSymbol: String? = nil,
+        label: String,
+        active: Bool = false,
+        hint: ToolbarHoverHint,
+        helpText: String,
+        hoveredHint: Binding<ToolbarHoverHint?>,
+        action: @escaping () -> Void
+    ) {
+        self.symbol = symbol
+        self.activeSymbol = activeSymbol
+        self.label = label
+        self.active = active
+        self.hint = hint
+        self.helpText = helpText
+        self._hoveredHint = hoveredHint
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: (active ? (activeSymbol ?? symbol) : symbol))
+                    .font(.system(size: 14, weight: active ? .semibold : .medium))
+                    .frame(height: 16)
+                Text(label)
+                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(isHovered ? 1.0 : 0.88))
+            .frame(width: 48, height: 42)
+            .background(backgroundFill)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 0.85)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if hovering {
+                hoveredHint = hint
+            } else if hoveredHint == hint {
+                hoveredHint = nil
+            }
+        }
+    }
+
+    private var backgroundFill: Color {
+        if active { return Color.accentColor.opacity(isHovered ? 0.24 : 0.17) }
+        if isHovered { return Color.primary.opacity(0.11) }
+        return .clear
+    }
+
+    private var borderColor: Color {
+        if active { return Color.accentColor.opacity(0.42) }
+        if isHovered { return Color.primary.opacity(0.10) }
+        return .clear
+    }
+}
+
+private struct ToolbarCancelButton: View {
+    let hint: ToolbarHoverHint
+    @Binding var hoveredHint: ToolbarHoverHint?
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isHovered ? Color.red : Color.primary.opacity(0.75))
+                .frame(width: 30, height: 30)
+                .background(isHovered ? Color.red.opacity(0.15) : Color.primary.opacity(0.07))
+                .clipShape(Circle())
+                .overlay(
+                    Circle()
+                        .strokeBorder(isHovered ? Color.red.opacity(0.32) : Color.clear, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+                .scaleEffect(isHovered ? 1.05 : 1.0)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("放弃截图并关闭（Esc）")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if hovering {
+                hoveredHint = hint
+            } else if hoveredHint == hint {
+                hoveredHint = nil
+            }
+        }
+    }
+}
+
+private struct ToolbarPrimaryCopyButton: View {
+    let hint: ToolbarHoverHint
+    @Binding var hoveredHint: ToolbarHoverHint?
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11.5, weight: .bold))
+                Text("复制")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("↩")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(
+                LinearGradient(
+                    colors: isHovered
+                        ? [Color(red: 0.17, green: 0.77, blue: 0.40), Color(red: 0.12, green: 0.67, blue: 0.34)]
+                        : [Color(red: 0.14, green: 0.72, blue: 0.36), Color(red: 0.10, green: 0.62, blue: 0.31)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Color(red: 0.10, green: 0.60, blue: 0.30).opacity(isHovered ? 0.40 : 0.22), radius: isHovered ? 6 : 3, y: 1.5)
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("复制截图到剪贴板（Enter）")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if hovering {
+                hoveredHint = hint
+            } else if hoveredHint == hint {
+                hoveredHint = nil
+            }
+        }
+    }
+}
+
+private struct ToolbarSegmentedPill: View {
+    let symbol: String?
+    let title: String
+    let selected: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            }
+            .foregroundStyle(selected ? Color.primary : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(selected ? Color.primary.opacity(0.18) : (isHovered ? Color.primary.opacity(0.08) : Color.clear))
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.10)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct ToolbarColorSwatchButton: View {
+    let preset: AnnotationColorPreset
+    let selected: Bool
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(preset.swiftUIColor)
+                    .frame(width: 15, height: 15)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.24), lineWidth: 0.7)
+                    )
+                if selected {
+                    Circle()
+                        .strokeBorder(Color.primary, lineWidth: 1.7)
+                        .frame(width: 21, height: 21)
+                } else if isHovered {
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.1)
+                        .frame(width: 20, height: 20)
+                }
+            }
+            .frame(width: 22, height: 22)
+            .scaleEffect(isHovered ? 1.10 : 1.0)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.10)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
 struct ScreenshotToolbarView: View {
     @ObservedObject var state: ScreenshotToolbarState
     let usesNativeGlassContainer: Bool
@@ -219,226 +627,52 @@ struct ScreenshotToolbarView: View {
     let onCancel: () -> Void
     let onConfirmCopy: () -> Void
 
-    private let cornerRadius: CGFloat = 15
+    @State private var hoveredHint: ToolbarHoverHint? = nil
 
-    private let drawTools: [AnnotationTool] = [
-        .rectangle, .ellipse, .line, .arrow, .pen, .mosaic, .text, .step, .highlight, .spotlight, .magnifier
-    ]
+    private let cornerRadius: CGFloat = 18
+
+    private let shapeTools: [AnnotationTool] = [.rectangle, .ellipse, .line, .arrow]
+    private let markupTools: [AnnotationTool] = [.pen, .mosaic, .text, .step]
+    private let focusTools: [AnnotationTool] = [.highlight, .spotlight, .magnifier]
+
+    private var activeDisplayHint: ToolbarHoverHint {
+        if let hoveredHint {
+            return hoveredHint
+        }
+        if state.activeTool != .none {
+            return ToolbarHoverHint(
+                title: state.activeTool.shortName,
+                detail: state.activeTool.plainDescription,
+                shortcut: state.activeTool.shortcutKey.isEmpty ? nil : state.activeTool.shortcutKey
+            )
+        }
+        return ToolbarHoverHint(
+            title: "小提示",
+            detail: "点上排图标标注 · 双击选区直接复制",
+            shortcut: "Enter 复制"
+        )
+    }
 
     var body: some View {
         let content = VStack(spacing: 6) {
-            // Main tool + action bar
-            HStack(spacing: 3) {
-                ForEach(drawTools) { tool in
-                    let isOn = (state.activeTool == tool)
-                    if tool == .text {
-                        Button {
-                            onSelectTool(isOn ? .none : tool)
-                        } label: {
-                            Text("T")
-                                .font(.system(size: 14, weight: .bold, design: .serif))
-                                .foregroundStyle(.primary)
-                                .frame(width: 28, height: 26)
-                                .background(isOn ? Color.primary.opacity(0.20) : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(isOn ? Color.primary.opacity(0.32) : Color.clear, lineWidth: 0.8)
-                                        .allowsHitTesting(false)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .help(tool.tooltip)
-                    } else {
-                        toolbarIconButton(
-                            symbol: tool.symbolName,
-                            active: isOn,
-                            tint: nil,
-                            help: tool.tooltip
-                        ) {
-                            onSelectTool(isOn ? .none : tool)
-                        }
-                    }
-                }
+            drawToolsRow
 
-                barDivider
-
-                toolbarIconButton(symbol: "arrow.uturn.backward", active: false, tint: nil, help: "撤销（⌘Z）", disabled: !state.canUndo, action: onUndo)
-                toolbarIconButton(symbol: "arrow.uturn.forward", active: false, tint: nil, help: "重做（⇧⌘Z）", disabled: !state.canRedo, action: onRedo)
-
-                barDivider
-
-                toolbarPillButton(symbol: "arrow.up.and.down.text.horizontal", label: "长截图", active: false, help: "滚动长截图（S）", action: onScrollCapture)
-                toolbarPillButton(symbol: "pin", label: "贴图", active: false, help: "钉在桌面置顶（P）", action: onPin)
-                toolbarPillButton(symbol: "text.viewfinder", label: "OCR", active: false, help: "离线识别文字 / 二维码（O）", action: onOCR)
-                toolbarPillButton(symbol: "translate", label: "直译", active: false, help: "识字并直接翻译（T）", action: onTranslate)
-                toolbarPillButton(symbol: "sparkles", label: "变清晰", active: false, help: "本地 AI 超分变高清 / 文字锐化（E）", action: onUpscaleHD)
-
-                barDivider
-
-                toolbarPillButton(
-                    symbol: "app.dashed",
-                    label: "圆角",
-                    active: state.roundedShadowEnabled,
-                    help: state.roundedShadowEnabled ? "已开启圆角与柔和阴影（点击关闭）" : "为截图自动加上苹果风圆角与柔和阴影",
-                    action: onToggleRoundedShadow
-                )
-                toolbarPillButton(
-                    symbol: "square.and.arrow.down",
-                    label: "保存",
-                    active: false,
-                    help: "保存 PNG 到默认文件夹（⌘S；按住 ⌥ 点可弹窗另存）",
-                    action: onSavePNG
-                )
-                toolbarPillButton(
-                    symbol: "doc.richtext",
-                    label: "PDF",
-                    active: false,
-                    help: "导出为 PDF 文件",
-                    action: onSavePDF
-                )
-
-                barDivider
-
-                toolbarIconButton(symbol: "xmark", active: false, tint: Color.primary.opacity(0.85), help: "取消（Esc）", action: onCancel)
-
-                Button(action: onConfirmCopy) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11.5, weight: .bold))
-                        Text("复制")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color(red: 0.14, green: 0.68, blue: 0.34))
-                    .clipShape(Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("复制截图到剪贴板（Enter）")
-            }
-
-            // Sub-options bar when an annotation tool is active
             if state.activeTool != .none {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.14))
-                    .frame(height: 0.75)
-
-                HStack(spacing: 10) {
-                    // Stroke/brush thickness
-                    HStack(spacing: 5) {
-                        ForEach(0..<3, id: \.self) { tier in
-                            let dotSize: CGFloat = tier == 0 ? 6 : (tier == 1 ? 9.5 : 13)
-                            let selected = (state.strokeTier == tier)
-                            Button {
-                                state.strokeTier = tier
-                                onStyleChanged()
-                            } label: {
-                                Circle()
-                                    .fill(Color.primary.opacity(selected ? 0.92 : 0.45))
-                                    .frame(width: dotSize, height: dotSize)
-                                    .frame(width: 22, height: 22)
-                                    .background(selected ? Color.primary.opacity(0.16) : Color.clear)
-                                    .clipShape(Circle())
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(tier == 0 ? "细" : (tier == 1 ? "中" : "粗"))
-                        }
-                    }
-
-                    if state.activeTool == .mosaic {
-                        barDivider
-                        HStack(spacing: 4) {
-                            ForEach(MosaicDrawShape.allCases, id: \.self) { shape in
-                                let selected = (state.mosaicShape == shape)
-                                Button {
-                                    state.mosaicShape = shape
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: shape == .rectangle ? "rectangle.dashed" : "scribble.variable")
-                                            .font(.system(size: 10.5))
-                                        Text(shape.rawValue)
-                                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                    }
-                                    .foregroundStyle(selected ? .primary : .secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.primary.opacity(selected ? 0.20 : 0.06))
-                                    .clipShape(Capsule())
-                                    .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .help(shape == .rectangle ? "拉框直接打马赛克（精准）" : "画笔自由涂抹")
-                            }
-                        }
-
-                        barDivider
-                        HStack(spacing: 4) {
-                            ForEach(MosaicBrushStyle.allCases, id: \.self) { style in
-                                let selected = (state.mosaicStyle == style)
-                                Button {
-                                    state.mosaicStyle = style
-                                } label: {
-                                    Text(style.rawValue)
-                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? .primary : .secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Color.primary.opacity(selected ? 0.20 : 0.06))
-                                        .clipShape(Capsule())
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    if state.activeTool.supportsColor {
-                        barDivider
-                        HStack(spacing: 6) {
-                            ForEach(AnnotationColorPreset.all) { preset in
-                                let selected = (state.selectedColorID == preset.id)
-                                Button {
-                                    state.selectedColorID = preset.id
-                                    onStyleChanged()
-                                } label: {
-                                    ZStack {
-                                        Circle()
-                                            .fill(preset.swiftUIColor)
-                                            .frame(width: 15, height: 15)
-                                            .overlay(
-                                                Circle()
-                                                    .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.7)
-                                            )
-                                        if selected {
-                                            Circle()
-                                                .strokeBorder(Color.primary, lineWidth: 1.8)
-                                                .frame(width: 21, height: 21)
-                                        }
-                                    }
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Circle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Text(state.activeTool.tooltip)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 4)
+                hairlineDivider
+                contextualInspectorRow
             }
+
+            hairlineDivider
+
+            actionsRow
+
+            hairlineDivider
+
+            footerHintBar
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(minWidth: 536)
 
         if usesNativeGlassContainer {
             content
@@ -449,7 +683,7 @@ struct ScreenshotToolbarView: View {
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.45),
+                                    Color.white.opacity(0.46),
                                     Color.white.opacity(0.10),
                                     Color.white.opacity(0.24)
                                 ],
@@ -472,63 +706,327 @@ struct ScreenshotToolbarView: View {
         }
     }
 
+    // MARK: - Row 1: Grouped Annotation Tools + Undo/Redo
+
+    private var drawToolsRow: some View {
+        HStack(spacing: 3) {
+            drawToolGroup(shapeTools)
+            subtleGroupDot
+            drawToolGroup(markupTools)
+            subtleGroupDot
+            drawToolGroup(focusTools)
+
+            Spacer(minLength: 10)
+
+            barDivider
+
+            ToolbarDrawButton(
+                tool: nil,
+                symbol: "arrow.uturn.backward",
+                isTextGlyph: false,
+                active: false,
+                disabled: !state.canUndo,
+                hint: ToolbarHoverHint(title: "撤销", detail: "撤回上一步标注", shortcut: "⌘Z"),
+                helpText: "撤销上一步标注（⌘Z）",
+                hoveredHint: $hoveredHint,
+                action: onUndo
+            )
+            ToolbarDrawButton(
+                tool: nil,
+                symbol: "arrow.uturn.forward",
+                isTextGlyph: false,
+                active: false,
+                disabled: !state.canRedo,
+                hint: ToolbarHoverHint(title: "重做", detail: "恢复刚才撤回的标注", shortcut: "⇧⌘Z"),
+                helpText: "重做标注（⇧⌘Z）",
+                hoveredHint: $hoveredHint,
+                action: onRedo
+            )
+        }
+    }
+
+    private func drawToolGroup(_ tools: [AnnotationTool]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(tools) { tool in
+                let isOn = (state.activeTool == tool)
+                ToolbarDrawButton(
+                    tool: tool,
+                    symbol: isOn ? tool.activeSymbolName : tool.symbolName,
+                    isTextGlyph: tool == .text,
+                    active: isOn,
+                    disabled: false,
+                    hint: ToolbarHoverHint(
+                        title: tool.shortName,
+                        detail: tool.plainDescription,
+                        shortcut: tool.shortcutKey.isEmpty ? nil : tool.shortcutKey
+                    ),
+                    helpText: tool.tooltip,
+                    hoveredHint: $hoveredHint
+                ) {
+                    onSelectTool(isOn ? .none : tool)
+                }
+            }
+        }
+    }
+
+    // MARK: - Contextual Inspector Bar (Adapts Labels & Controls Per Tool)
+
+    private var contextualInspectorRow: some View {
+        let tool = state.activeTool
+        return HStack(spacing: 8) {
+            Text(tool.tierControlTitle)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            if tool.usesTextTierPills {
+                HStack(spacing: 2) {
+                    ForEach(0..<3, id: \.self) { tier in
+                        let label = tool.tierLabels[tier]
+                        ToolbarSegmentedPill(
+                            symbol: nil,
+                            title: label,
+                            selected: state.strokeTier == tier,
+                            helpText: "\(tool.tierControlTitle)：\(label)"
+                        ) {
+                            state.strokeTier = tier
+                            onStyleChanged()
+                        }
+                    }
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.06))
+                .clipShape(Capsule())
+            } else {
+                HStack(spacing: 4) {
+                    ForEach(0..<3, id: \.self) { tier in
+                        let dotSize: CGFloat = tier == 0 ? 6 : (tier == 1 ? 9.5 : 13)
+                        let selected = (state.strokeTier == tier)
+                        let label = tool.tierLabels[tier]
+                        Button {
+                            state.strokeTier = tier
+                            onStyleChanged()
+                        } label: {
+                            Circle()
+                                .fill(Color.primary.opacity(selected ? 0.92 : 0.42))
+                                .frame(width: dotSize, height: dotSize)
+                                .frame(width: 22, height: 22)
+                                .background(selected ? Color.primary.opacity(0.16) : Color.clear)
+                                .clipShape(Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(tool.tierControlTitle)：\(label)")
+                    }
+                }
+            }
+
+            if tool == .mosaic {
+                barDivider
+                HStack(spacing: 2) {
+                    ForEach(MosaicDrawShape.allCases, id: \.self) { shape in
+                        ToolbarSegmentedPill(
+                            symbol: shape == .rectangle ? "rectangle.dashed" : "scribble.variable",
+                            title: shape.rawValue,
+                            selected: state.mosaicShape == shape,
+                            helpText: shape == .rectangle ? "拉框直接打码（精准）" : "画笔自由涂抹打码"
+                        ) {
+                            state.mosaicShape = shape
+                        }
+                    }
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.06))
+                .clipShape(Capsule())
+
+                HStack(spacing: 2) {
+                    ForEach(MosaicBrushStyle.allCases, id: \.self) { style in
+                        ToolbarSegmentedPill(
+                            symbol: nil,
+                            title: style.rawValue,
+                            selected: state.mosaicStyle == style,
+                            helpText: style == .pixelate ? "像素格马赛克" : "柔和毛玻璃模糊"
+                        ) {
+                            state.mosaicStyle = style
+                        }
+                    }
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.06))
+                .clipShape(Capsule())
+            }
+
+            if tool.supportsColor {
+                barDivider
+                HStack(spacing: 5) {
+                    ForEach(AnnotationColorPreset.all) { preset in
+                        ToolbarColorSwatchButton(
+                            preset: preset,
+                            selected: state.selectedColorID == preset.id
+                        ) {
+                            state.selectedColorID = preset.id
+                            onStyleChanged()
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    // MARK: - Row 2: Clean Icon+Label Actions, Export, and Single Primary CTA
+
+    private var actionsRow: some View {
+        HStack(spacing: 2) {
+            // Group 1: Smart tools
+            ToolbarActionTile(
+                symbol: "rectangle.expand.vertical",
+                label: "长截图",
+                hint: ToolbarHoverHint(title: "长截图", detail: "自动或手动向下滚动，拼接完整长图", shortcut: "S"),
+                helpText: "滚动拼接长截图（S）",
+                hoveredHint: $hoveredHint,
+                action: onScrollCapture
+            )
+            ToolbarActionTile(
+                symbol: "pin",
+                label: "贴桌面",
+                hint: ToolbarHoverHint(title: "贴桌面", detail: "把截图钉在屏幕最上层，随时对照看", shortcut: "P"),
+                helpText: "把截图钉在桌面置顶（P）",
+                hoveredHint: $hoveredHint,
+                action: onPin
+            )
+            ToolbarActionTile(
+                symbol: "text.viewfinder",
+                label: "识字",
+                hint: ToolbarHoverHint(title: "识字", detail: "离线提取图片里的文字和二维码", shortcut: "O"),
+                helpText: "离线识别图中文字或二维码（O）",
+                hoveredHint: $hoveredHint,
+                action: onOCR
+            )
+            ToolbarActionTile(
+                symbol: "translate",
+                label: "翻译",
+                hint: ToolbarHoverHint(title: "翻译", detail: "自动识别图里外语并翻译成中文", shortcut: "T"),
+                helpText: "识别图中文字并直接翻译（T）",
+                hoveredHint: $hoveredHint,
+                action: onTranslate
+            )
+            ToolbarActionTile(
+                symbol: "wand.and.sparkles",
+                label: "变高清",
+                hint: ToolbarHoverHint(title: "变高清", detail: "本地 AI 糊图变清晰 / 文字锐化，带对比滑块", shortcut: "E"),
+                helpText: "本地 AI 超分变高清 / 文字锐化（E）",
+                hoveredHint: $hoveredHint,
+                action: onUpscaleHD
+            )
+
+            barDivider
+
+            // Group 2: Polish & Save
+            ToolbarActionTile(
+                symbol: "app.dashed",
+                activeSymbol: "app.badge.checkmark.fill",
+                label: "圆角",
+                active: state.roundedShadowEnabled,
+                hint: ToolbarHoverHint(
+                    title: state.roundedShadowEnabled ? "圆角阴影 · 已开启" : "圆角阴影 · 未开启",
+                    detail: state.roundedShadowEnabled ? "复制或保存时自动加上苹果风圆角与柔影（点此关闭）" : "点此为截图自动加上苹果风圆角与柔和阴影",
+                    shortcut: nil
+                ),
+                helpText: state.roundedShadowEnabled ? "已开启圆角与柔和阴影（点击关闭）" : "为截图加上苹果风圆角与柔和阴影",
+                hoveredHint: $hoveredHint,
+                action: onToggleRoundedShadow
+            )
+            ToolbarActionTile(
+                symbol: "square.and.arrow.down",
+                label: "保存",
+                hint: ToolbarHoverHint(title: "保存图片", detail: "存 PNG 到默认文件夹（按住 ⌥ 点击可自选位置）", shortcut: "⌘S"),
+                helpText: "保存 PNG 到默认文件夹（⌘S；按住 ⌥ 点击可另存）",
+                hoveredHint: $hoveredHint,
+                action: onSavePNG
+            )
+            ToolbarActionTile(
+                symbol: "doc.richtext",
+                label: "存PDF",
+                hint: ToolbarHoverHint(title: "存为 PDF", detail: "将截图直接导出为高清 PDF 文件", shortcut: nil),
+                helpText: "导出为 PDF 文件",
+                hoveredHint: $hoveredHint,
+                action: onSavePDF
+            )
+
+            Spacer(minLength: 6)
+
+            barDivider
+
+            // Group 3: Dismiss + Single Prominent Primary Action (Trailing)
+            HStack(spacing: 6) {
+                ToolbarCancelButton(
+                    hint: ToolbarHoverHint(title: "取消", detail: "放弃本次截图并退出", shortcut: "Esc"),
+                    hoveredHint: $hoveredHint,
+                    action: onCancel
+                )
+                ToolbarPrimaryCopyButton(
+                    hint: ToolbarHoverHint(title: "复制截图", detail: "写入剪贴板，随时 ⌘V 粘贴", shortcut: "Enter"),
+                    hoveredHint: $hoveredHint,
+                    action: onConfirmCopy
+                )
+            }
+            .padding(.leading, 2)
+        }
+    }
+
+    // MARK: - Live 0ms Hover Caption Footer
+
+    private var footerHintBar: some View {
+        let hint = activeDisplayHint
+        return HStack(spacing: 5) {
+            Text(hint.title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.86))
+                .fixedSize()
+            Text("·")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(.secondary.opacity(0.55))
+            Text(hint.detail)
+                .font(.system(size: 10.5, weight: .regular))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
+            if let key = hint.shortcut, !key.isEmpty {
+                Text(key)
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(Color.primary.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    .fixedSize()
+            }
+        }
+        .frame(height: 17)
+        .padding(.horizontal, 3)
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.11))
+            .frame(height: 0.75)
+    }
+
+    private var subtleGroupDot: some View {
+        Circle()
+            .fill(Color.primary.opacity(0.22))
+            .frame(width: 2.5, height: 2.5)
+            .padding(.horizontal, 4)
+    }
+
     private var barDivider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.16))
-            .frame(width: 0.75, height: 18)
-            .padding(.horizontal, 2)
-    }
-
-    private func toolbarIconButton(
-        symbol: String,
-        active: Bool,
-        tint: Color?,
-        help: String,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : (tint ?? Color.primary))
-                .frame(width: 28, height: 26)
-                .background(active ? Color.primary.opacity(0.20) : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(active ? Color.primary.opacity(0.32) : Color.clear, lineWidth: 0.8)
-                        .allowsHitTesting(false)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .help(help)
-    }
-
-    private func toolbarPillButton(
-        symbol: String,
-        label: String,
-        active: Bool,
-        help: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 3.5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                Text(label)
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 4.5)
-            .background(Color.primary.opacity(active ? 0.20 : 0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help(help)
+            .fill(Color.primary.opacity(0.14))
+            .frame(width: 0.75, height: 20)
+            .padding(.horizontal, 3)
     }
 }
 
@@ -1615,8 +2113,8 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         let h = Int((rect.height * snapshot.backingScale).rounded())
         let prefix: String
         switch entryMode {
-        case .quickOCR: prefix = "OCR · "
-        case .quickTranslate: prefix = "识字直译 · "
+        case .quickOCR: prefix = "截图识字 · "
+        case .quickTranslate: prefix = "截图翻译 · "
         case .directScroll: prefix = "框选滚动区 · "
         case .full:
             if isHoverWindow {
@@ -2120,7 +2618,7 @@ final class ScreenshotOverlayController {
 
     private func showToolbar(for localRect: NSRect) {
         if toolbarPanel == nil {
-            let initialSize = NSSize(width: 720, height: 42)
+            let initialSize = NSSize(width: 556, height: 114)
             let inset = LiquidGlassWindowHelper.shadowHaloInset
             let panel = ScreenshotToolbarPanel(
                 contentRect: NSRect(x: 0, y: 0, width: initialSize.width + inset * 2, height: initialSize.height + inset * 2)
@@ -2176,7 +2674,7 @@ final class ScreenshotOverlayController {
                 hostingView: hosting,
                 to: panel,
                 contentSize: initialSize,
-                cornerRadius: 15
+                cornerRadius: 18
             )
             self.toolbarPanel = panel
             self.toolbarHostingView = hosting
@@ -2194,10 +2692,11 @@ final class ScreenshotOverlayController {
               let rootView = toolbarRootView,
               let screen = currentScreen else { return }
 
+        hosting.invalidateIntrinsicContentSize()
         hosting.layoutSubtreeIfNeeded()
         let fit = hosting.fittingSize
-        let width = max(560, ceil(fit.width))
-        let height = max(40, ceil(fit.height))
+        let width = max(536, ceil(fit.width))
+        let height = max(96, ceil(fit.height))
 
         let sOrigin = screen.frame.origin
         let globalSel = NSRect(
