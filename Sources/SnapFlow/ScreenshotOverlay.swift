@@ -97,7 +97,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable {
         case .step: return "点击画面自动标出 ① ② ③ 步骤号"
         case .highlight: return "半透明荧光笔，像划重点一样"
         case .spotlight: return "框内保持明亮，框外自动压暗"
-        case .magnifier: return "拉圆放大局部细节，做教程更清晰"
+        case .magnifier: return "拉出圆形或方框放大镜，支持引线指向细节、拖动与缩放"
         }
     }
 
@@ -154,6 +154,11 @@ enum MosaicDrawShape: String, CaseIterable {
     case brush = "涂抹"
 }
 
+enum MagnifierShape: String, CaseIterable {
+    case circle = "圆形"
+    case roundedRect = "方框"
+}
+
 struct AnnotationColorPreset: Identifiable, Equatable {
     let id: String
     let nsColor: NSColor
@@ -182,6 +187,11 @@ struct StrokeAnnotation {
     var mosaicStyle: MosaicBrushStyle = .pixelate
     var mosaicShape: MosaicDrawShape = .rectangle
     var mosaicTier: Int = 1
+    var magnifierShape: MagnifierShape = .circle
+    var magnifierHasCallout: Bool = true
+    var magnifierSourceCenter: NSPoint = .zero
+    var magnifierLensCenter: NSPoint = .zero
+    var magnifierHalfSize: NSSize = NSSize(width: 64, height: 64)
 }
 
 // MARK: - Overlay Window & Toolbar State
@@ -245,6 +255,8 @@ final class ScreenshotToolbarState: ObservableObject {
     @Published var strokeTier: Int = 1 // 0 = thin, 1 = medium, 2 = thick
     @Published var mosaicStyle: MosaicBrushStyle = .pixelate
     @Published var mosaicShape: MosaicDrawShape = .rectangle
+    @Published var magnifierShape: MagnifierShape = .circle
+    @Published var magnifierHasCallout: Bool = true
     @Published var canUndo: Bool = false
     @Published var canRedo: Bool = false
     @Published var roundedShadowEnabled: Bool = AppSettings.shared.screenshotRoundedShadow
@@ -640,9 +652,17 @@ struct ScreenshotToolbarView: View {
             return hoveredHint
         }
         if state.activeTool != .none {
+            let detail: String
+            if state.activeTool == .magnifier {
+                detail = state.magnifierHasCallout
+                    ? "从细节往空处拉出带引线放大镜，画完可拖镜面、取景圆点或控点缩放"
+                    : "直接在细节上拉出原地放大镜，画完可拖动位置或拉控点改大小"
+            } else {
+                detail = state.activeTool.plainDescription
+            }
             return ToolbarHoverHint(
                 title: state.activeTool.shortName,
-                detail: state.activeTool.plainDescription,
+                detail: detail,
                 shortcut: state.activeTool.shortcutKey.isEmpty ? nil : state.activeTool.shortcutKey
             )
         }
@@ -855,6 +875,50 @@ struct ScreenshotToolbarView: View {
                 .clipShape(Capsule())
             }
 
+            if tool == .magnifier {
+                barDivider
+                HStack(spacing: 2) {
+                    ForEach(MagnifierShape.allCases, id: \.self) { shape in
+                        ToolbarSegmentedPill(
+                            symbol: shape == .circle ? "circle" : "rectangle",
+                            title: shape.rawValue,
+                            selected: state.magnifierShape == shape,
+                            helpText: shape == .circle ? "圆形玻璃放大镜" : "圆角方框放大镜（适合放大一行文字或按钮）"
+                        ) {
+                            state.magnifierShape = shape
+                            onStyleChanged()
+                        }
+                    }
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.06))
+                .clipShape(Capsule())
+
+                HStack(spacing: 2) {
+                    ToolbarSegmentedPill(
+                        symbol: "line.diagonal",
+                        title: "带引线",
+                        selected: state.magnifierHasCallout,
+                        helpText: "从细节往空处拖出放大镜，自动带引线指向小圆点"
+                    ) {
+                        state.magnifierHasCallout = true
+                        onStyleChanged()
+                    }
+                    ToolbarSegmentedPill(
+                        symbol: "scope",
+                        title: "原地",
+                        selected: !state.magnifierHasCallout,
+                        helpText: "直接盖在细节上方原地放大"
+                    ) {
+                        state.magnifierHasCallout = false
+                        onStyleChanged()
+                    }
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.06))
+                .clipShape(Capsule())
+            }
+
             if tool.supportsColor {
                 barDivider
                 HStack(spacing: 5) {
@@ -1034,6 +1098,12 @@ struct ScreenshotToolbarView: View {
 
 @MainActor
 final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
+    private enum MagnifierHandle: Equatable {
+        case sourceTarget
+        case circleRadius
+        case rectCorner(ResizeHandle)
+    }
+
     private enum InteractionMode {
         case idle
         case creatingSelection(anchor: NSPoint)
@@ -1041,6 +1111,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         case resizingSelection(handle: ResizeHandle, originalRect: NSRect, anchor: NSPoint)
         case drawingAnnotation
         case movingAnnotation(index: Int, lastPoint: NSPoint, originalSnapshot: [StrokeAnnotation], didMove: Bool)
+        case draggingMagnifierHandle(index: Int, handle: MagnifierHandle, anchorCorner: NSPoint, originalSnapshot: [StrokeAnnotation], didMove: Bool)
     }
 
     private enum ResizeHandle: CaseIterable {
@@ -1344,7 +1415,12 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             hoveredAnnotationIndex = nil
             NSCursor.crosshair.set()
         } else {
-            hoveredAnnotationIndex = hitTestDraggableAnnotation(at: p)
+            if (toolbarState.activeTool == .none || toolbarState.activeTool == .magnifier),
+               let magHit = hitTestMagnifierHandle(at: p) {
+                hoveredAnnotationIndex = magHit.index
+            } else {
+                hoveredAnnotationIndex = hitTestDraggableAnnotation(at: p)
+            }
             updateCursor(at: p)
         }
         needsDisplay = true
@@ -1378,9 +1454,35 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // Hit-test existing annotations (text is always draggable in T/arrow mode; all annotations draggable in arrow mode!)
+        // Check interactive magnifier handles (resize knobs + source target ring) when in arrow or magnifier mode
+        if sel.contains(p),
+           (toolbarState.activeTool == .none || toolbarState.activeTool == .magnifier),
+           let hit = hitTestMagnifierHandle(at: p) {
+            selectedAnnotationIndex = hit.index
+            syncToolbarStateToMagnifier(annotations[hit.index])
+            let anchor = magnifierOppositeCorner(for: annotations[hit.index], handle: hit.handle)
+            interaction = .draggingMagnifierHandle(
+                index: hit.index,
+                handle: hit.handle,
+                anchorCorner: anchor,
+                originalSnapshot: annotations,
+                didMove: false
+            )
+            if case .sourceTarget = hit.handle {
+                NSCursor.closedHand.set()
+            } else {
+                NSCursor.crosshair.set()
+            }
+            needsDisplay = true
+            return
+        }
+
+        // Hit-test existing annotations (text/step/magnifier draggable in their own tools; all annotations draggable in arrow mode!)
         if sel.contains(p), let hitIdx = hitTestDraggableAnnotation(at: p) {
             selectedAnnotationIndex = hitIdx
+            if annotations[hitIdx].tool == .magnifier {
+                syncToolbarStateToMagnifier(annotations[hitIdx])
+            }
             if event.clickCount == 2 && annotations[hitIdx].tool == .text {
                 beginReeditingTextAnnotation(at: hitIdx)
                 return
@@ -1426,6 +1528,28 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 selectedAnnotationIndex = annotations.count - 1
                 nextStepNumber += 1
                 pushUndoSnapshot(prior)
+                needsDisplay = true
+                return
+            }
+            if tool == .magnifier {
+                let shape = toolbarState.magnifierShape
+                let hasCallout = toolbarState.magnifierHasCallout
+                let initialHalf = hasCallout ? defaultMagnifierHalfSize(for: shape) : NSSize(width: 24, height: 24)
+                activeStroke = StrokeAnnotation(
+                    tool: .magnifier,
+                    color: toolbarState.activeNSColor,
+                    lineWidth: toolbarState.strokeWidth,
+                    startPoint: p,
+                    endPoint: p,
+                    points: [p],
+                    mosaicTier: toolbarState.strokeTier,
+                    magnifierShape: shape,
+                    magnifierHasCallout: hasCallout,
+                    magnifierSourceCenter: p,
+                    magnifierLensCenter: p,
+                    magnifierHalfSize: initialHalf
+                )
+                interaction = .drawingAnnotation
                 needsDisplay = true
                 return
             }
@@ -1496,6 +1620,32 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         case .drawingAnnotation:
             if var stroke = activeStroke {
                 stroke.endPoint = p
+                if stroke.tool == .magnifier {
+                    if stroke.magnifierHasCallout {
+                        stroke.magnifierLensCenter = p
+                    } else if stroke.magnifierShape == .circle {
+                        let r = max(24, min(220, hypot(p.x - stroke.startPoint.x, p.y - stroke.startPoint.y)))
+                        stroke.magnifierSourceCenter = stroke.startPoint
+                        stroke.magnifierLensCenter = stroke.startPoint
+                        stroke.magnifierHalfSize = NSSize(width: r, height: r)
+                    } else {
+                        let rect = NSRect(
+                            x: min(stroke.startPoint.x, p.x),
+                            y: min(stroke.startPoint.y, p.y),
+                            width: abs(p.x - stroke.startPoint.x),
+                            height: abs(p.y - stroke.startPoint.y)
+                        )
+                        let mid = NSPoint(x: rect.midX, y: rect.midY)
+                        stroke.magnifierSourceCenter = mid
+                        stroke.magnifierLensCenter = mid
+                        stroke.magnifierHalfSize = NSSize(
+                            width: max(28, min(230, rect.width * 0.5)),
+                            height: max(22, min(180, rect.height * 0.5))
+                        )
+                    }
+                    activeStroke = stroke
+                    break
+                }
                 let isFreehand = (stroke.tool == .pen || stroke.tool == .highlight || (stroke.tool == .mosaic && stroke.mosaicShape == .brush))
                 if isFreehand {
                     if let last = stroke.points.last, hypot(last.x - p.x, last.y - p.y) >= 2.0 {
@@ -1509,16 +1659,62 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             let dx = p.x - lastPt.x
             let dy = p.y - lastPt.y
             if abs(dx) >= 0.5 || abs(dy) >= 0.5 {
-                annotations[idx].startPoint.x += dx
-                annotations[idx].startPoint.y += dy
-                annotations[idx].endPoint.x += dx
-                annotations[idx].endPoint.y += dy
-                for i in 0..<annotations[idx].points.count {
-                    annotations[idx].points[i].x += dx
-                    annotations[idx].points[i].y += dy
+                if annotations[idx].tool == .magnifier {
+                    let moveWhole = !annotations[idx].magnifierHasCallout || event.modifierFlags.contains(.option)
+                    annotations[idx].magnifierLensCenter.x += dx
+                    annotations[idx].magnifierLensCenter.y += dy
+                    if moveWhole {
+                        annotations[idx].magnifierSourceCenter.x += dx
+                        annotations[idx].magnifierSourceCenter.y += dy
+                    }
+                    annotations[idx].startPoint = annotations[idx].magnifierLensCenter
+                    annotations[idx].endPoint = annotations[idx].magnifierLensCenter
+                } else {
+                    annotations[idx].startPoint.x += dx
+                    annotations[idx].startPoint.y += dy
+                    annotations[idx].endPoint.x += dx
+                    annotations[idx].endPoint.y += dy
+                    for i in 0..<annotations[idx].points.count {
+                        annotations[idx].points[i].x += dx
+                        annotations[idx].points[i].y += dy
+                    }
                 }
                 interaction = .movingAnnotation(index: idx, lastPoint: p, originalSnapshot: origSnapshot, didMove: true)
             }
+        case .draggingMagnifierHandle(let idx, let handle, let anchorCorner, let origSnapshot, _):
+            guard idx >= 0 && idx < annotations.count, annotations[idx].tool == .magnifier else { break }
+            let clamped = selectionRect.map { clampPoint($0, point: p) } ?? p
+            switch handle {
+            case .sourceTarget:
+                annotations[idx].magnifierSourceCenter = clamped
+            case .circleRadius:
+                let c = annotations[idx].magnifierLensCenter
+                let r = max(26, min(220, hypot(clamped.x - c.x, clamped.y - c.y)))
+                annotations[idx].magnifierHalfSize = NSSize(width: r, height: r)
+            case .rectCorner:
+                let minX = min(anchorCorner.x, clamped.x)
+                let maxX = max(anchorCorner.x, clamped.x)
+                let minY = min(anchorCorner.y, clamped.y)
+                let maxY = max(anchorCorner.y, clamped.y)
+                let w = max(56, min(460, maxX - minX))
+                let h = max(44, min(360, maxY - minY))
+                let cx = clamped.x >= anchorCorner.x ? (anchorCorner.x + w * 0.5) : (anchorCorner.x - w * 0.5)
+                let cy = clamped.y >= anchorCorner.y ? (anchorCorner.y + h * 0.5) : (anchorCorner.y - h * 0.5)
+                let newCenter = NSPoint(x: cx, y: cy)
+                annotations[idx].magnifierLensCenter = newCenter
+                annotations[idx].magnifierHalfSize = NSSize(width: w * 0.5, height: h * 0.5)
+                if !annotations[idx].magnifierHasCallout {
+                    annotations[idx].magnifierSourceCenter = newCenter
+                }
+                annotations[idx].startPoint = newCenter
+            }
+            interaction = .draggingMagnifierHandle(
+                index: idx,
+                handle: handle,
+                anchorCorner: anchorCorner,
+                originalSnapshot: origSnapshot,
+                didMove: true
+            )
         }
         needsDisplay = true
     }
@@ -1545,7 +1741,30 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 onSelectionFinalized?(sel)
             }
         case .drawingAnnotation:
-            if let stroke = activeStroke {
+            if var stroke = activeStroke {
+                if stroke.tool == .magnifier {
+                    let dragDist = hypot(stroke.endPoint.x - stroke.startPoint.x, stroke.endPoint.y - stroke.startPoint.y)
+                    if stroke.magnifierHasCallout {
+                        if dragDist < 24 {
+                            let container = selectionRect ?? bounds
+                            stroke.magnifierLensCenter = smartCalloutLensCenter(
+                                from: stroke.magnifierSourceCenter,
+                                halfSize: stroke.magnifierHalfSize,
+                                in: container
+                            )
+                        }
+                    } else if dragDist < 12 {
+                        stroke.magnifierHalfSize = defaultMagnifierHalfSize(for: stroke.magnifierShape)
+                    }
+                    stroke.startPoint = stroke.magnifierLensCenter
+                    stroke.endPoint = stroke.magnifierLensCenter
+                    let prior = annotations
+                    annotations.append(stroke)
+                    selectedAnnotationIndex = annotations.count - 1
+                    pushUndoSnapshot(prior)
+                    activeStroke = nil
+                    break
+                }
                 let isFreehand = (stroke.tool == .pen || stroke.tool == .highlight || (stroke.tool == .mosaic && stroke.mosaicShape == .brush))
                 let isMeaningful: Bool
                 if isFreehand {
@@ -1564,6 +1783,11 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 activeStroke = nil
             }
         case .movingAnnotation(_, _, let origSnapshot, let didMove):
+            if didMove {
+                pushUndoSnapshot(origSnapshot)
+            }
+            updateCursor(at: p)
+        case .draggingMagnifierHandle(_, _, _, let origSnapshot, let didMove):
             if didMove {
                 pushUndoSnapshot(origSnapshot)
             }
@@ -1654,12 +1878,60 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             resizeActiveTextFieldToFit()
             return
         }
-        if let idx = selectedAnnotationIndex, idx >= 0, idx < annotations.count, annotations[idx].tool == .text {
+        guard let idx = selectedAnnotationIndex, idx >= 0, idx < annotations.count else { return }
+        if annotations[idx].tool == .text {
             let prior = annotations
             annotations[idx].color = toolbarState.activeNSColor
             annotations[idx].lineWidth = toolbarState.fontSize
             pushUndoSnapshot(prior)
             needsDisplay = true
+        } else if annotations[idx].tool == .magnifier {
+            var updated = annotations[idx]
+            var changed = false
+
+            if updated.mosaicTier != toolbarState.strokeTier {
+                updated.mosaicTier = toolbarState.strokeTier
+                changed = true
+            }
+            if updated.magnifierShape != toolbarState.magnifierShape {
+                updated.magnifierShape = toolbarState.magnifierShape
+                if updated.magnifierShape == .roundedRect {
+                    let r = max(updated.magnifierHalfSize.width, updated.magnifierHalfSize.height)
+                    updated.magnifierHalfSize = NSSize(width: max(68, min(200, r * 1.25)), height: max(46, min(150, r * 0.82)))
+                } else {
+                    let r = max(36, min(150, (updated.magnifierHalfSize.width + updated.magnifierHalfSize.height) * 0.5))
+                    updated.magnifierHalfSize = NSSize(width: r, height: r)
+                }
+                changed = true
+            }
+            if updated.magnifierHasCallout != toolbarState.magnifierHasCallout {
+                updated.magnifierHasCallout = toolbarState.magnifierHasCallout
+                if updated.magnifierHasCallout {
+                    let dist = hypot(
+                        updated.magnifierLensCenter.x - updated.magnifierSourceCenter.x,
+                        updated.magnifierLensCenter.y - updated.magnifierSourceCenter.y
+                    )
+                    if dist < 20 {
+                        updated.magnifierLensCenter = smartCalloutLensCenter(
+                            from: updated.magnifierSourceCenter,
+                            halfSize: updated.magnifierHalfSize,
+                            in: selectionRect ?? bounds
+                        )
+                        updated.startPoint = updated.magnifierLensCenter
+                    }
+                } else {
+                    updated.magnifierLensCenter = updated.magnifierSourceCenter
+                    updated.startPoint = updated.magnifierSourceCenter
+                }
+                changed = true
+            }
+
+            if changed {
+                let prior = annotations
+                annotations[idx] = updated
+                pushUndoSnapshot(prior)
+                needsDisplay = true
+            }
         }
     }
 
@@ -1747,16 +2019,20 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             if let live = activeStroke, live.tool != .spotlight {
                 drawAnnotation(live, in: ctx, isLivePreview: true)
             }
-            // Subtle dashed outline around hovered or selected draggable annotation (UI-only, never exported!)
+            // Subtle selection chrome around hovered or selected draggable annotation (UI-only, never exported!)
             let highlightIdx = selectedAnnotationIndex ?? hoveredAnnotationIndex
             if let hIdx = highlightIdx, hIdx >= 0, hIdx < annotations.count, editingTextIndex != hIdx {
-                let box = annotationBounds(for: annotations[hIdx]).insetBy(dx: -4, dy: -4)
-                ctx.saveGState()
-                ctx.setStrokeColor(NSColor(srgbRed: 0.25, green: 0.72, blue: 1.0, alpha: 0.92).cgColor)
-                ctx.setLineWidth(1.2)
-                ctx.setLineDash(phase: 0, lengths: [4, 3])
-                ctx.stroke(box)
-                ctx.restoreGState()
+                if annotations[hIdx].tool == .magnifier {
+                    drawMagnifierEditingHandles(for: annotations[hIdx], in: ctx)
+                } else {
+                    let box = annotationBounds(for: annotations[hIdx]).insetBy(dx: -4, dy: -4)
+                    ctx.saveGState()
+                    ctx.setStrokeColor(NSColor(srgbRed: 0.25, green: 0.72, blue: 1.0, alpha: 0.92).cgColor)
+                    ctx.setLineWidth(1.2)
+                    ctx.setLineDash(phase: 0, lengths: [4, 3])
+                    ctx.stroke(box)
+                    ctx.restoreGState()
+                }
             }
             ctx.restoreGState()
         }
@@ -1960,55 +2236,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             break
 
         case .magnifier:
-            let center = item.startPoint
-            let radius = max(18, hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y))
-            let zoomFactor: CGFloat = item.mosaicTier == 0 ? 1.75 : (item.mosaicTier == 2 ? 3.0 : 2.2)
-            let circleRect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-            let circlePath = CGPath(ellipseIn: circleRect, transform: nil)
-
-            // Outer soft shadow
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 12, color: NSColor.black.withAlphaComponent(0.38).cgColor)
-            ctx.addPath(circlePath)
-            ctx.setFillColor(NSColor.black.withAlphaComponent(0.15).cgColor)
-            ctx.fillPath()
-            ctx.restoreGState()
-
-            // Magnified 2x crystal crop from Retina snapshot
-            let srcHalf = radius / zoomFactor
-            let scale = snapshot.backingScale
-            let pxX = (center.x - srcHalf) * scale
-            let pxY = (bounds.height - (center.y + srcHalf)) * scale
-            let pxSpan = (srcHalf * 2) * scale
-            let imgW = CGFloat(snapshot.cgImage.width)
-            let imgH = CGFloat(snapshot.cgImage.height)
-            let clampedX = max(0, min(imgW - 2, pxX))
-            let clampedY = max(0, min(imgH - 2, pxY))
-            let clampedW = max(2, min(imgW - clampedX, pxSpan))
-            let clampedH = max(2, min(imgH - clampedY, pxSpan))
-
-            ctx.saveGState()
-            ctx.addPath(circlePath)
-            ctx.clip()
-            ctx.interpolationQuality = .high
-            if let zoomedCG = snapshot.cgImage.cropping(to: CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)) {
-                ctx.draw(zoomedCG, in: circleRect)
-            }
-            // Subtle top-left glass specular sheen
-            let sheenRect = NSRect(x: circleRect.minX + radius * 0.18, y: circleRect.midY + radius * 0.12, width: radius * 1.4, height: radius * 0.72)
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.11).cgColor)
-            ctx.fillEllipse(in: sheenRect)
-            ctx.restoreGState()
-
-            // Liquid Glass double rim border
-            ctx.saveGState()
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
-            ctx.setLineWidth(2.6)
-            ctx.strokeEllipse(in: circleRect)
-            ctx.setStrokeColor(NSColor(srgbRed: 0.22, green: 0.65, blue: 1.0, alpha: 0.75).cgColor)
-            ctx.setLineWidth(1.0)
-            ctx.strokeEllipse(in: circleRect.insetBy(dx: -1.6, dy: -1.6))
-            ctx.restoreGState()
+            drawMagnifierAnnotation(item, in: ctx)
         }
 
         ctx.restoreGState()
@@ -2337,6 +2565,15 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 return
             }
             if sel.contains(point) {
+                if (toolbarState.activeTool == .none || toolbarState.activeTool == .magnifier),
+                   let magHit = hitTestMagnifierHandle(at: point) {
+                    if case .sourceTarget = magHit.handle {
+                        NSCursor.openHand.set()
+                    } else {
+                        NSCursor.crosshair.set()
+                    }
+                    return
+                }
                 if hitTestDraggableAnnotation(at: point) != nil {
                     NSCursor.openHand.set()
                     return
@@ -2385,8 +2622,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 height: max(8, abs(item.endPoint.y - item.startPoint.y))
             )
         case .magnifier:
-            let r = max(18, hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y))
-            return NSRect(x: item.startPoint.x - r, y: item.startPoint.y - r, width: r * 2, height: r * 2)
+            return magnifierLensRect(for: item)
         case .mosaic:
             if item.mosaicShape == .rectangle {
                 return NSRect(
@@ -2438,6 +2674,8 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 eligible = (item.tool == .text)
             case .step:
                 eligible = (item.tool == .step)
+            case .magnifier:
+                eligible = (item.tool == .magnifier)
             default:
                 eligible = false
             }
@@ -2453,7 +2691,18 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 if pointToSegmentDistance(point, item.startPoint, item.endPoint) <= max(10, item.lineWidth + 6) {
                     return idx
                 }
-            case .rectangle, .ellipse, .spotlight, .magnifier:
+            case .magnifier:
+                if item.magnifierShape == .circle {
+                    let r = max(item.magnifierHalfSize.width, item.magnifierHalfSize.height)
+                    if hypot(point.x - item.magnifierLensCenter.x, point.y - item.magnifierLensCenter.y) <= r + 4 {
+                        return idx
+                    }
+                } else {
+                    if box.insetBy(dx: -4, dy: -4).contains(point) {
+                        return idx
+                    }
+                }
+            case .rectangle, .ellipse, .spotlight:
                 if box.insetBy(dx: -8, dy: -8).contains(point) {
                     return idx
                 }
@@ -2483,6 +2732,426 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             x: max(0, min(bounds.width, point.x)),
             y: max(0, min(bounds.height, point.y))
         )
+    }
+
+    private func clampPoint(_ rect: NSRect, point: NSPoint) -> NSPoint {
+        NSPoint(
+            x: max(rect.minX, min(rect.maxX, point.x)),
+            y: max(rect.minY, min(rect.maxY, point.y))
+        )
+    }
+
+    // MARK: - Pro Callout Magnifier Helpers & Rendering
+
+    private func magnifierZoomFactor(for item: StrokeAnnotation) -> CGFloat {
+        switch item.mosaicTier {
+        case 0: return 1.8
+        case 2: return 3.0
+        default: return 2.2
+        }
+    }
+
+    private func defaultMagnifierHalfSize(for shape: MagnifierShape) -> NSSize {
+        switch shape {
+        case .circle: return NSSize(width: 64, height: 64)
+        case .roundedRect: return NSSize(width: 84, height: 52)
+        }
+    }
+
+    private func magnifierLensRect(for item: StrokeAnnotation) -> NSRect {
+        let hw = max(24, item.magnifierHalfSize.width)
+        let hh = max(20, item.magnifierShape == .circle ? hw : item.magnifierHalfSize.height)
+        return NSRect(
+            x: item.magnifierLensCenter.x - hw,
+            y: item.magnifierLensCenter.y - hh,
+            width: hw * 2,
+            height: hh * 2
+        )
+    }
+
+    private func magnifierSourceRect(for item: StrokeAnnotation) -> NSRect {
+        let zoom = magnifierZoomFactor(for: item)
+        let lens = magnifierLensRect(for: item)
+        let srcHW = max(10, (lens.width * 0.5) / zoom)
+        let srcHH = max(10, (lens.height * 0.5) / zoom)
+        return NSRect(
+            x: item.magnifierSourceCenter.x - srcHW,
+            y: item.magnifierSourceCenter.y - srcHH,
+            width: srcHW * 2,
+            height: srcHH * 2
+        )
+    }
+
+    private func magnifierCornerRadius(for rect: NSRect) -> CGFloat {
+        min(16, min(rect.width, rect.height) * 0.16)
+    }
+
+    private func magnifierPath(for rect: NSRect, shape: MagnifierShape) -> CGPath {
+        switch shape {
+        case .circle:
+            return CGPath(ellipseIn: rect, transform: nil)
+        case .roundedRect:
+            let cr = magnifierCornerRadius(for: rect)
+            return CGPath(roundedRect: rect, cornerWidth: cr, cornerHeight: cr, transform: nil)
+        }
+    }
+
+    private func smartCalloutLensCenter(from source: NSPoint, halfSize: NSSize, in sel: NSRect) -> NSPoint {
+        let safe = sel.insetBy(dx: 8, dy: 8)
+        let hw = halfSize.width
+        let hh = halfSize.height
+        let dx = hw + 44
+        let dy = hh + 28
+        let candidates: [NSPoint] = [
+            NSPoint(x: source.x + dx, y: source.y + dy),
+            NSPoint(x: source.x - dx, y: source.y + dy),
+            NSPoint(x: source.x + dx, y: source.y - dy),
+            NSPoint(x: source.x - dx, y: source.y - dy),
+            NSPoint(x: source.x + dx, y: source.y),
+            NSPoint(x: source.x - dx, y: source.y),
+            NSPoint(x: source.x, y: source.y + dy),
+            NSPoint(x: source.x, y: source.y - dy)
+        ]
+        for c in candidates {
+            let r = NSRect(x: c.x - hw, y: c.y - hh, width: hw * 2, height: hh * 2)
+            if safe.contains(r) {
+                return c
+            }
+        }
+        let minX = min(sel.maxX - hw - 6, sel.minX + hw + 6)
+        let maxX = max(sel.minX + hw + 6, sel.maxX - hw - 6)
+        let minY = min(sel.maxY - hh - 6, sel.minY + hh + 6)
+        let maxY = max(sel.minY + hh + 6, sel.maxY - hh - 6)
+        let fallbackX = (source.x > sel.midX) ? (source.x - dx) : (source.x + dx)
+        let fallbackY = (source.y > sel.midY) ? (source.y - dy) : (source.y + dy)
+        return NSPoint(
+            x: max(minX, min(maxX, fallbackX)),
+            y: max(minY, min(maxY, fallbackY))
+        )
+    }
+
+    private func shapeBoundaryPoint(
+        from center: NSPoint,
+        toward target: NSPoint,
+        halfSize: NSSize,
+        shape: MagnifierShape
+    ) -> NSPoint {
+        let dx = target.x - center.x
+        let dy = target.y - center.y
+        let dist = hypot(dx, dy)
+        guard dist > 0.001 else { return center }
+        let ux = dx / dist
+        let uy = dy / dist
+        switch shape {
+        case .circle:
+            let r = max(halfSize.width, halfSize.height)
+            return NSPoint(x: center.x + ux * r, y: center.y + uy * r)
+        case .roundedRect:
+            let hw = max(1, halfSize.width)
+            let hh = max(1, halfSize.height)
+            let tx = abs(ux) > 1e-6 ? hw / abs(ux) : CGFloat.greatestFiniteMagnitude
+            let ty = abs(uy) > 1e-6 ? hh / abs(uy) : CGFloat.greatestFiniteMagnitude
+            let tBox = min(tx, ty)
+            let px = ux * tBox
+            let py = uy * tBox
+            let cr = min(16, min(hw * 2, hh * 2) * 0.16)
+            let innerW = max(0, hw - cr)
+            let innerH = max(0, hh - cr)
+            if cr > 0.5 && abs(px) > innerW && abs(py) > innerH {
+                let cx = (px >= 0 ? innerW : -innerW)
+                let cy = (py >= 0 ? innerH : -innerH)
+                // Solve |(t*u) - c|^2 = cr^2 for largest positive t
+                let b = -(ux * cx + uy * cy)
+                let cVal = (cx * cx + cy * cy) - cr * cr
+                let disc = b * b - cVal
+                if disc >= 0 {
+                    let tArc = -b + sqrt(disc)
+                    if tArc > 0 {
+                        return NSPoint(x: center.x + ux * tArc, y: center.y + uy * tArc)
+                    }
+                }
+            }
+            return NSPoint(x: center.x + px, y: center.y + py)
+        }
+    }
+
+    private func drawMagnifierAnnotation(_ item: StrokeAnnotation, in ctx: CGContext) {
+        let lensRect = magnifierLensRect(for: item)
+        let lensPath = magnifierPath(for: lensRect, shape: item.magnifierShape)
+        let zoomFactor = magnifierZoomFactor(for: item)
+        let centerDist = hypot(
+            item.magnifierLensCenter.x - item.magnifierSourceCenter.x,
+            item.magnifierLensCenter.y - item.magnifierSourceCenter.y
+        )
+        let showCallout = item.magnifierHasCallout && centerDist > 3.5
+
+        // 1. Callout source focus ring + crisp edge-to-edge leader line (drawn underneath the elevated lens)
+        if showCallout {
+            let srcRect = magnifierSourceRect(for: item)
+            let srcPath = magnifierPath(for: srcRect, shape: item.magnifierShape)
+            let srcHalf = NSSize(width: srcRect.width * 0.5, height: srcRect.height * 0.5)
+            let lensHalf = NSSize(width: lensRect.width * 0.5, height: lensRect.height * 0.5)
+
+            let pFrom = shapeBoundaryPoint(
+                from: item.magnifierSourceCenter,
+                toward: item.magnifierLensCenter,
+                halfSize: srcHalf,
+                shape: item.magnifierShape
+            )
+            let pTo = shapeBoundaryPoint(
+                from: item.magnifierLensCenter,
+                toward: item.magnifierSourceCenter,
+                halfSize: lensHalf,
+                shape: item.magnifierShape
+            )
+
+            let srcEdgeDist = hypot(pFrom.x - item.magnifierSourceCenter.x, pFrom.y - item.magnifierSourceCenter.y)
+            let lensEdgeDist = hypot(pTo.x - item.magnifierLensCenter.x, pTo.y - item.magnifierLensCenter.y)
+
+            // Draw source area crisp double ring
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 5, color: NSColor.black.withAlphaComponent(0.32).cgColor)
+            ctx.addPath(srcPath)
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.06).cgColor)
+            ctx.fillPath()
+            ctx.addPath(srcPath)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+            ctx.setLineWidth(2.8)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.addPath(srcPath)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.18, green: 0.62, blue: 1.0, alpha: 0.95).cgColor)
+            ctx.setLineWidth(1.4)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            // Draw tangent leader line if the two shapes don't completely overlap
+            if centerDist > srcEdgeDist + lensEdgeDist + 2 {
+                ctx.saveGState()
+                ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 5, color: NSColor.black.withAlphaComponent(0.34).cgColor)
+                ctx.move(to: pFrom)
+                ctx.addLine(to: pTo)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+                ctx.setLineWidth(3.6)
+                ctx.strokePath()
+                ctx.restoreGState()
+
+                ctx.saveGState()
+                ctx.move(to: pFrom)
+                ctx.addLine(to: pTo)
+                ctx.setStrokeColor(NSColor(srgbRed: 0.18, green: 0.62, blue: 1.0, alpha: 0.96).cgColor)
+                ctx.setLineWidth(1.8)
+                ctx.strokePath()
+
+                // Anchor bead on source rim
+                let beadRect = NSRect(x: pFrom.x - 3.6, y: pFrom.y - 3.6, width: 7.2, height: 7.2)
+                ctx.setFillColor(NSColor(srgbRed: 0.18, green: 0.62, blue: 1.0, alpha: 1.0).cgColor)
+                ctx.fillEllipse(in: beadRect)
+                ctx.setStrokeColor(NSColor.white.cgColor)
+                ctx.setLineWidth(1.3)
+                ctx.strokeEllipse(in: beadRect)
+                ctx.restoreGState()
+            }
+        }
+
+        // 2. Elevated soft drop shadow behind the glass lens
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -6), blur: 16, color: NSColor.black.withAlphaComponent(0.40).cgColor)
+        ctx.addPath(lensPath)
+        ctx.setFillColor(NSColor(srgbRed: 0.10, green: 0.10, blue: 0.12, alpha: 0.85).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // 3. Aspect-ratio-preserving Retina crystal zoomed crop
+        let srcHalfW = (lensRect.width * 0.5) / zoomFactor
+        let srcHalfH = (lensRect.height * 0.5) / zoomFactor
+        let srcC = item.magnifierSourceCenter
+        let scale = snapshot.backingScale
+
+        let pxLeft = (srcC.x - srcHalfW) * scale
+        let pxRight = (srcC.x + srcHalfW) * scale
+        let pxTop = (bounds.height - (srcC.y + srcHalfH)) * scale
+        let pxBottom = (bounds.height - (srcC.y - srcHalfH)) * scale
+
+        let imgW = CGFloat(snapshot.cgImage.width)
+        let imgH = CGFloat(snapshot.cgImage.height)
+        let cLeft = max(0, min(imgW, pxLeft))
+        let cRight = max(0, min(imgW, pxRight))
+        let cTop = max(0, min(imgH, pxTop))
+        let cBottom = max(0, min(imgH, pxBottom))
+
+        ctx.saveGState()
+        ctx.addPath(lensPath)
+        ctx.clip()
+        ctx.setFillColor(NSColor(srgbRed: 0.12, green: 0.12, blue: 0.14, alpha: 1.0).cgColor)
+        ctx.fill(lensRect)
+
+        let pxSpanW = max(0.001, pxRight - pxLeft)
+        let pxSpanH = max(0.001, pxBottom - pxTop)
+        if cRight - cLeft >= 1, cBottom - cTop >= 1 {
+            let u0 = (cLeft - pxLeft) / pxSpanW
+            let u1 = (cRight - pxLeft) / pxSpanW
+            let vTop = (cTop - pxTop) / pxSpanH
+            let vBot = (cBottom - pxTop) / pxSpanH
+            let destX = lensRect.minX + u0 * lensRect.width
+            let destW = (u1 - u0) * lensRect.width
+            let destMaxY = lensRect.maxY - vTop * lensRect.height
+            let destMinY = lensRect.maxY - vBot * lensRect.height
+            let destRect = CGRect(x: destX, y: destMinY, width: destW, height: destMaxY - destMinY)
+            ctx.interpolationQuality = .high
+            if let zoomedCG = snapshot.cgImage.cropping(
+                to: CGRect(x: cLeft, y: cTop, width: cRight - cLeft, height: cBottom - cTop)
+            ) {
+                ctx.draw(zoomedCG, in: destRect)
+            }
+        }
+
+        // Subtle Liquid Glass specular highlight at top
+        let sheenRect = NSRect(
+            x: lensRect.minX + lensRect.width * 0.08,
+            y: lensRect.midY + lensRect.height * 0.08,
+            width: lensRect.width * 0.84,
+            height: lensRect.height * 0.42
+        )
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+        ctx.fillEllipse(in: sheenRect)
+        ctx.restoreGState()
+
+        // 4. Liquid Glass crisp double rim border
+        ctx.saveGState()
+        ctx.addPath(lensPath)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        ctx.setLineWidth(2.8)
+        ctx.strokePath()
+
+        let outerRect = lensRect.insetBy(dx: -1.6, dy: -1.6)
+        let outerPath = magnifierPath(for: outerRect, shape: item.magnifierShape)
+        ctx.addPath(outerPath)
+        ctx.setStrokeColor(NSColor(srgbRed: 0.20, green: 0.64, blue: 1.0, alpha: 0.85).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func magnifierResizeKnobCenters(for item: StrokeAnnotation) -> [(MagnifierHandle, NSPoint)] {
+        let rect = magnifierLensRect(for: item)
+        switch item.magnifierShape {
+        case .circle:
+            let r = rect.width * 0.5
+            let angle: CGFloat = -.pi / 4 // bottom-right 45°
+            let pt = NSPoint(
+                x: item.magnifierLensCenter.x + cos(angle) * r,
+                y: item.magnifierLensCenter.y + sin(angle) * r
+            )
+            return [(.circleRadius, pt)]
+        case .roundedRect:
+            return [
+                (.rectCorner(.topLeft), NSPoint(x: rect.minX, y: rect.maxY)),
+                (.rectCorner(.topRight), NSPoint(x: rect.maxX, y: rect.maxY)),
+                (.rectCorner(.bottomRight), NSPoint(x: rect.maxX, y: rect.minY)),
+                (.rectCorner(.bottomLeft), NSPoint(x: rect.minX, y: rect.minY))
+            ]
+        }
+    }
+
+    private func magnifierOppositeCorner(for item: StrokeAnnotation, handle: MagnifierHandle) -> NSPoint {
+        let rect = magnifierLensRect(for: item)
+        switch handle {
+        case .rectCorner(.topLeft): return NSPoint(x: rect.maxX, y: rect.minY)
+        case .rectCorner(.topRight): return NSPoint(x: rect.minX, y: rect.minY)
+        case .rectCorner(.bottomRight): return NSPoint(x: rect.minX, y: rect.maxY)
+        case .rectCorner(.bottomLeft): return NSPoint(x: rect.maxX, y: rect.maxY)
+        default: return item.magnifierLensCenter
+        }
+    }
+
+    private func hitTestMagnifierHandle(at point: NSPoint) -> (index: Int, handle: MagnifierHandle)? {
+        // Prioritize currently selected magnifier first, then top-most to bottom-most
+        var order: [Int] = []
+        if let selIdx = selectedAnnotationIndex, selIdx >= 0, selIdx < annotations.count, annotations[selIdx].tool == .magnifier {
+            order.append(selIdx)
+        }
+        for idx in stride(from: annotations.count - 1, through: 0, by: -1) {
+            if annotations[idx].tool == .magnifier && !order.contains(idx) {
+                order.append(idx)
+            }
+        }
+        for idx in order {
+            let item = annotations[idx]
+            // 1. Resize knob(s)
+            for (handle, center) in magnifierResizeKnobCenters(for: item) {
+                if hypot(point.x - center.x, point.y - center.y) <= 11 {
+                    return (idx, handle)
+                }
+            }
+            // 2. Source target ring (when callout is separated)
+            if item.magnifierHasCallout {
+                let srcRect = magnifierSourceRect(for: item)
+                let dist = hypot(point.x - item.magnifierSourceCenter.x, point.y - item.magnifierSourceCenter.y)
+                let minHitRadius: CGFloat = 15
+                if item.magnifierShape == .circle {
+                    if dist <= max(minHitRadius, srcRect.width * 0.5 + 6) {
+                        return (idx, .sourceTarget)
+                    }
+                } else {
+                    let hitRect = srcRect.insetBy(dx: -6, dy: -6)
+                    if hitRect.contains(point) || dist <= minHitRadius {
+                        return (idx, .sourceTarget)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func drawMagnifierEditingHandles(for item: StrokeAnnotation, in ctx: CGContext) {
+        // Resize knobs on lens rim/corners
+        for (_, center) in magnifierResizeKnobCenters(for: item) {
+            let knob = NSRect(x: center.x - 5.5, y: center.y - 5.5, width: 11, height: 11)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: knob)
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(srgbRed: 0.16, green: 0.56, blue: 1.0, alpha: 1.0).cgColor)
+            ctx.setLineWidth(1.9)
+            ctx.strokeEllipse(in: knob)
+            ctx.restoreGState()
+        }
+
+        // Source target draggable grip dot when callout mode is active
+        if item.magnifierHasCallout {
+            let c = item.magnifierSourceCenter
+            let grip = NSRect(x: c.x - 4.5, y: c.y - 4.5, width: 9, height: 9)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+            ctx.setFillColor(NSColor(srgbRed: 1.0, green: 0.45, blue: 0.12, alpha: 0.96).cgColor)
+            ctx.fillEllipse(in: grip)
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: grip)
+            ctx.restoreGState()
+        }
+    }
+
+    private func syncToolbarStateToMagnifier(_ item: StrokeAnnotation) {
+        guard item.tool == .magnifier else { return }
+        if toolbarState.strokeTier != item.mosaicTier {
+            toolbarState.strokeTier = item.mosaicTier
+        }
+        if toolbarState.magnifierShape != item.magnifierShape {
+            toolbarState.magnifierShape = item.magnifierShape
+        }
+        if toolbarState.magnifierHasCallout != item.magnifierHasCallout {
+            toolbarState.magnifierHasCallout = item.magnifierHasCallout
+        }
     }
 
     private func recomputeNextStepNumber() {
