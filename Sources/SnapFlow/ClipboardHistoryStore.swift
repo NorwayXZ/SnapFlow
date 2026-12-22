@@ -39,6 +39,8 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
     var id: UUID
     var kind: ClipboardItemKind
     var text: String?
+    var rtfFileName: String?
+    var htmlFileName: String?
     var imageFileName: String?
     var imageWidth: Int?
     var imageHeight: Int?
@@ -50,6 +52,10 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
     var isPinned: Bool
     var starTag: StarTag?
     var ocrText: String?
+
+    var hasRichText: Bool {
+        rtfFileName != nil || htmlFileName != nil
+    }
 
     var isProtected: Bool {
         isPinned || starTag != nil
@@ -204,9 +210,11 @@ final class ClipboardHistoryStore: ObservableObject {
             return
         }
 
-        // 3. Fallback to plain text
+        // 3. Fallback to text (preserve optional RTF/HTML alongside plain text so ↵ vs ⌥↵ plain-text paste works faithfully!)
         if let text = pb.string(forType: .string) {
-            recordText(text, sourceApp: sourceApp)
+            let rtfData = pb.data(forType: .rtf)
+            let htmlData = pb.data(forType: .html)
+            recordText(text, sourceApp: sourceApp, rtfData: rtfData, htmlData: htmlData)
         }
     }
 
@@ -231,7 +239,13 @@ final class ClipboardHistoryStore: ObservableObject {
         return nil
     }
 
-    func recordText(_ rawText: String, sourceApp: String?, archiveToFolder: Bool = true) {
+    func recordText(
+        _ rawText: String,
+        sourceApp: String?,
+        archiveToFolder: Bool = true,
+        rtfData: Data? = nil,
+        htmlData: Data? = nil
+    ) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -252,10 +266,30 @@ final class ClipboardHistoryStore: ObservableObject {
             return
         }
 
+        let id = UUID()
+        var rtfName: String? = nil
+        var htmlName: String? = nil
+        if let rtfData, !rtfData.isEmpty, rtfData.count <= 2 * 1024 * 1024 {
+            let name = "\(id.uuidString).rtf"
+            ensureDirectories()
+            if (try? rtfData.write(to: imagesDir.appendingPathComponent(name), options: .atomic)) != nil {
+                rtfName = name
+            }
+        }
+        if let htmlData, !htmlData.isEmpty, htmlData.count <= 2 * 1024 * 1024 {
+            let name = "\(id.uuidString).html"
+            ensureDirectories()
+            if (try? htmlData.write(to: imagesDir.appendingPathComponent(name), options: .atomic)) != nil {
+                htmlName = name
+            }
+        }
+
         let item = ClipboardItem(
-            id: UUID(),
+            id: id,
             kind: .text,
             text: storedText,
+            rtfFileName: rtfName,
+            htmlFileName: htmlName,
             imageFileName: nil,
             imageWidth: nil,
             imageHeight: nil,
@@ -320,6 +354,8 @@ final class ClipboardHistoryStore: ObservableObject {
             id: id,
             kind: .image,
             text: nil,
+            rtfFileName: nil,
+            htmlFileName: nil,
             imageFileName: fileName,
             imageWidth: dims.width,
             imageHeight: dims.height,
@@ -379,13 +415,30 @@ final class ClipboardHistoryStore: ObservableObject {
         }
     }
 
-    func restoreToPasteboard(_ item: ClipboardItem) -> Bool {
+    func restoreToPasteboard(_ item: ClipboardItem, plainTextOnly: Bool = false) -> Bool {
         let pb = NSPasteboard.general
         switch item.kind {
         case .text:
             guard let text = item.text else { return false }
             pb.clearContents()
-            pb.setString(text, forType: .string)
+            if plainTextOnly {
+                // Scrub zero-width chars & normalize line endings, write strictly plain UTF-8 string
+                let clean = text
+                    .replacingOccurrences(of: "\u{200B}", with: "")
+                    .replacingOccurrences(of: "\u{FEFF}", with: "")
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                pb.setString(clean, forType: .string)
+            } else {
+                pb.setString(text, forType: .string)
+                if let rtfName = item.rtfFileName,
+                   let rtfData = try? Data(contentsOf: imagesDir.appendingPathComponent(rtfName)) {
+                    pb.setData(rtfData, forType: .rtf)
+                }
+                if let htmlName = item.htmlFileName,
+                   let htmlData = try? Data(contentsOf: imagesDir.appendingPathComponent(htmlName)) {
+                    pb.setData(htmlData, forType: .html)
+                }
+            }
         case .image:
             guard let fileName = item.imageFileName else { return false }
             let url = imagesDir.appendingPathComponent(fileName)
@@ -406,6 +459,87 @@ final class ClipboardHistoryStore: ObservableObject {
             save()
         }
         return true
+    }
+
+    enum CollageDirection {
+        case vertical
+        case horizontal
+    }
+
+    /// Combines 2..N selected clipboard images vertically or horizontally into a crisp Retina PNG.
+    func buildCollage(itemIDs: [UUID], direction: CollageDirection, gapPx: CGFloat = 16) -> (cgImage: CGImage, pointSize: NSSize)? {
+        var cgImages: [CGImage] = []
+        for id in itemIDs {
+            guard let item = items.first(where: { $0.id == id && $0.kind == .image }),
+                  let img = fullImage(for: item),
+                  let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                continue
+            }
+            cgImages.append(cg)
+        }
+        guard cgImages.count >= 2 else { return nil }
+
+        let padding = gapPx
+        let bgColor = NSColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1).cgColor
+
+        switch direction {
+        case .vertical:
+            let targetW = CGFloat(cgImages.map(\.width).max() ?? 100)
+            let scaledHeights: [CGFloat] = cgImages.map { cg in
+                let scale = targetW / max(1, CGFloat(cg.width))
+                return (CGFloat(cg.height) * scale).rounded()
+            }
+            let totalW = Int((targetW + padding * 2).rounded())
+            let totalH = Int((scaledHeights.reduce(0, +) + gapPx * CGFloat(cgImages.count - 1) + padding * 2).rounded())
+
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(
+                    data: nil, width: totalW, height: totalH,
+                    bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.setFillColor(bgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+            var cursorTop = padding
+            for (idx, cg) in cgImages.enumerated() {
+                let h = scaledHeights[idx]
+                let drawY = CGFloat(totalH) - cursorTop - h
+                ctx.draw(cg, in: CGRect(x: padding, y: drawY, width: targetW, height: h))
+                cursorTop += h + gapPx
+            }
+            guard let out = ctx.makeImage() else { return nil }
+            return (out, NSSize(width: CGFloat(out.width) * 0.5, height: CGFloat(out.height) * 0.5))
+
+        case .horizontal:
+            let targetH = CGFloat(cgImages.map(\.height).max() ?? 100)
+            let scaledWidths: [CGFloat] = cgImages.map { cg in
+                let scale = targetH / max(1, CGFloat(cg.height))
+                return (CGFloat(cg.width) * scale).rounded()
+            }
+            let totalW = Int((scaledWidths.reduce(0, +) + gapPx * CGFloat(cgImages.count - 1) + padding * 2).rounded())
+            let totalH = Int((targetH + padding * 2).rounded())
+
+            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(
+                    data: nil, width: totalW, height: totalH,
+                    bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.setFillColor(bgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+            var cursorX = padding
+            for (idx, cg) in cgImages.enumerated() {
+                let w = scaledWidths[idx]
+                ctx.draw(cg, in: CGRect(x: cursorX, y: padding, width: w, height: targetH))
+                cursorX += w + gapPx
+            }
+            guard let out = ctx.makeImage() else { return nil }
+            return (out, NSSize(width: CGFloat(out.width) * 0.5, height: CGFloat(out.height) * 0.5))
+        }
     }
 
     func togglePin(id: UUID) {
@@ -486,9 +620,15 @@ final class ClipboardHistoryStore: ObservableObject {
     }
 
     private func removeImageFileIfNeeded(for item: ClipboardItem) {
-        guard item.kind == .image, let fileName = item.imageFileName else { return }
-        let url = imagesDir.appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: url)
+        if let fileName = item.imageFileName {
+            try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(fileName))
+        }
+        if let rtf = item.rtfFileName {
+            try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(rtf))
+        }
+        if let html = item.htmlFileName {
+            try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(html))
+        }
     }
 
     private func ensureDirectories() {

@@ -167,12 +167,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.handleCopyTranslation()
         }
 
+        bubbleController.onRequestSwitchMode = { [weak self] mode in
+            self?.handleSwitchBubbleMode(mode)
+        }
+
         clipboardController.onVisibilityChanged = { [weak self] visible, frames in
             self?.hotkeyManager.updateClipboardPanelVisibility(visible: visible, frames: frames)
         }
 
-        clipboardController.onPasteItem = { [weak self] item, previousApp in
-            self?.handleSelectClipboardItem(item, previousApp: previousApp)
+        clipboardController.onPasteItem = { [weak self] item, previousApp, plainTextOnly in
+            self?.handleSelectClipboardItem(item, previousApp: previousApp, plainTextOnly: plainTextOnly)
         }
 
         clipboardController.onTranslateItem = { [weak self] item, point in
@@ -197,6 +201,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.ocrPanelController.recognizeAndShow(cgImage: cg, near: point, autoTranslate: false)
         }
 
+        clipboardController.onUpscaleImageItem = { [weak self] item in
+            guard let img = ClipboardHistoryStore.shared.fullImage(for: item),
+                  let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                self?.bubbleController.showToast("无法读取这张图片")
+                return
+            }
+            UpscaleCompareWindowController.shared.show(cgImage: cg, pointSize: img.size)
+        }
+
+        clipboardController.onCollageImages = { [weak self] ids, direction in
+            guard let collage = ClipboardHistoryStore.shared.buildCollage(itemIDs: ids, direction: direction) else {
+                self?.bubbleController.showToast("拼图失败，请至少选择 2 张有效图片")
+                return
+            }
+            ScreenCaptureService.shared.copyToPasteboard(collage.cgImage, pointSize: collage.pointSize)
+            ClipboardHistoryStore.shared.checkPasteboard()
+            let dirLabel = (direction == .vertical) ? "竖拼长图" : "横拼对比图"
+            self?.bubbleController.showToast("\(dirLabel)（\(collage.cgImage.width) × \(collage.cgImage.height)）已复制到剪贴板 ✓")
+        }
+
         screenshotController.onActiveStateChanged = { [weak self] _ in
             self?.syncScreenshotHotkeyState()
         }
@@ -211,6 +235,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         screenshotController.onRequestScrollCapture = { [weak self] screen, rect in
             self?.scrollController.start(on: screen, appKitRect: rect)
+        }
+        screenshotController.onRequestUpscale = { cg, ptSize in
+            UpscaleCompareWindowController.shared.show(cgImage: cg, pointSize: ptSize)
+        }
+
+        UpscaleCompareWindowController.shared.onToast = { [weak self] msg in
+            self?.bubbleController.showToast(msg)
+        }
+        UpscaleCompareWindowController.shared.onRequestPin = { image, rect in
+            PinImageManager.shared.pin(image: image, at: rect)
         }
 
         scrollController.onActiveStateChanged = { [weak self] _ in
@@ -235,6 +269,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         PinImageManager.shared.onRequestOCR = { [weak self] cg, pt, autoTranslate in
             self?.ocrPanelController.recognizeAndShow(cgImage: cg, near: pt, autoTranslate: autoTranslate)
+        }
+        PinImageManager.shared.onRequestUpscale = { cg, size in
+            UpscaleCompareWindowController.shared.show(cgImage: cg, pointSize: size)
         }
         PinImageManager.shared.onToast = { [weak self] msg in
             self?.bubbleController.showToast(msg)
@@ -347,19 +384,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startTranslation(sourceText: String, near point: NSPoint) {
         currentTranslationTask?.cancel()
-        bubbleController.showLoading(sourceText: sourceText, near: point)
+        bubbleController.showLoading(sourceText: sourceText, near: point, mode: .translate)
+        runBubbleTask(sourceText: sourceText, mode: .translate)
+    }
 
+    private func handleSwitchBubbleMode(_ mode: BubbleActionMode) {
+        let source = bubbleController.state.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else { return }
+        if bubbleController.state.activeMode == mode && !bubbleController.state.isLoading && bubbleController.state.errorMessage == nil {
+            return
+        }
+        currentTranslationTask?.cancel()
+        bubbleController.switchToLoading(mode: mode)
+        runBubbleTask(sourceText: source, mode: mode)
+    }
+
+    private func runBubbleTask(sourceText: String, mode: BubbleActionMode) {
         let engineChoice = AppSettings.shared.engineChoice
         let direction = AppSettings.shared.direction
 
         currentTranslationTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await TranslationService.shared.translate(
-                    text: sourceText,
-                    engineChoice: engineChoice,
-                    direction: direction
-                )
+                let result: TranslationResult
+                switch mode {
+                case .translate:
+                    result = try await TranslationService.shared.translate(
+                        text: sourceText,
+                        engineChoice: engineChoice,
+                        direction: direction
+                    )
+                case .rewrite(let style):
+                    result = try await TranslationService.shared.rewrite(
+                        text: sourceText,
+                        style: style,
+                        engineChoice: engineChoice
+                    )
+                }
                 guard !Task.isCancelled, self.bubbleController.state.isVisible else { return }
 
                 if self.bubbleController.state.autoReplaceQueued {
@@ -401,8 +462,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bubbleController.showCopiedFeedbackAndDismissSoon()
     }
 
-    private func handleSelectClipboardItem(_ item: ClipboardItem, previousApp: NSRunningApplication?) {
-        guard ClipboardHistoryStore.shared.restoreToPasteboard(item) else {
+    private func handleSelectClipboardItem(_ item: ClipboardItem, previousApp: NSRunningApplication?, plainTextOnly: Bool) {
+        guard ClipboardHistoryStore.shared.restoreToPasteboard(item, plainTextOnly: plainTextOnly) else {
             bubbleController.showToast("无法读取这条剪贴板记录")
             return
         }
@@ -413,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             hotkeyManager.postCommandV(delay: 0.08)
         } else {
-            bubbleController.showToast("已复制到剪贴板 ✓")
+            bubbleController.showToast(plainTextOnly ? "已复制纯净纯文本 ✓" : "已复制到剪贴板 ✓")
         }
     }
 
@@ -510,6 +571,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         pinClipItem.target = self
         statusMenu.addItem(pinClipItem)
+
+        let upscaleClipItem = NSMenuItem(
+            title: "AI 糊图变高清（修复剪贴板图片）…",
+            action: #selector(menuUpscaleClipboardImage),
+            keyEquivalent: ""
+        )
+        upscaleClipItem.target = self
+        statusMenu.addItem(upscaleClipItem)
 
         let pinCount = PinImageManager.shared.pinCount
         if pinCount > 0 {
@@ -737,6 +806,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuPinFromPasteboard() {
         PinImageManager.shared.pinFromPasteboard()
+    }
+
+    @objc private func menuUpscaleClipboardImage() {
+        let pb = NSPasteboard.general
+        let types: [NSPasteboard.PasteboardType] = [.png, NSPasteboard.PasteboardType("public.jpeg"), .tiff]
+        for t in types {
+            if let data = pb.data(forType: t),
+               let img = NSImage(data: data),
+               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                UpscaleCompareWindowController.shared.show(cgImage: cg, pointSize: img.size)
+                return
+            }
+        }
+        if let latest = ClipboardHistoryStore.shared.sortedItems.first(where: { $0.kind == .image }),
+           let img = ClipboardHistoryStore.shared.fullImage(for: latest),
+           let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            UpscaleCompareWindowController.shared.show(cgImage: cg, pointSize: img.size)
+            return
+        }
+        bubbleController.showToast("剪贴板里当前没有图片可修复")
     }
 
     @objc private func menuToggleAllPins() {

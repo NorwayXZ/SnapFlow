@@ -179,11 +179,21 @@ struct BubbleContentView: View {
     let usesNativeGlassContainer: Bool
     let onReplace: () -> Void
     let onCopy: () -> Void
+    let onSelectMode: (BubbleActionMode) -> Void
 
     private let cornerRadius: CGFloat = 18
 
     private var needsScroll: Bool {
         state.translatedText.count > 220 || state.translatedText.components(separatedBy: "\n").count > 6
+    }
+
+    private var loadingText: String {
+        switch state.activeMode {
+        case .translate:
+            return state.autoReplaceQueued ? "译完自动替换原文…" : "正在翻译…"
+        case .rewrite(let style):
+            return state.autoReplaceQueued ? "改写完自动替换原文…" : "AI 正在\(style.buttonTitle)…"
+        }
     }
 
     var body: some View {
@@ -202,7 +212,7 @@ struct BubbleContentView: View {
                 HStack(spacing: 9) {
                     ProgressView()
                         .controlSize(.small)
-                    Text(state.autoReplaceQueued ? "译完自动替换原文…" : "正在翻译…")
+                    Text(loadingText)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.primary)
                     Spacer(minLength: 8)
@@ -211,12 +221,12 @@ struct BubbleContentView: View {
                         .foregroundStyle(.secondary)
                 }
             } else if let error = state.errorMessage {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                             .font(.system(size: 13))
-                        Text("翻译暂时没成功")
+                        Text(state.activeMode == .translate ? "翻译暂时没成功" : "改写暂时没成功")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.primary)
                     }
@@ -224,6 +234,9 @@ struct BubbleContentView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if state.activeMode != .translate {
+                        modeBar
+                    }
                 }
             } else {
                 Group {
@@ -252,6 +265,9 @@ struct BubbleContentView: View {
                 Rectangle()
                     .fill(Color.primary.opacity(0.14))
                     .frame(height: 0.75)
+
+                // Quick AI rewrite / polish capsules right inside the bubble (press R to replace!)
+                modeBar
 
                 HStack(spacing: 8) {
                     Text(state.badgeText)
@@ -341,20 +357,56 @@ struct BubbleContentView: View {
         }
     }
 
+    private var modeBar: some View {
+        HStack(spacing: 5) {
+            modePill("翻译", mode: .translate, symbol: "translate")
+            ForEach(RewriteStyle.allCases) { style in
+                modePill(style.buttonTitle, mode: .rewrite(style), symbol: "sparkles")
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func modePill(_ title: String, mode: BubbleActionMode, symbol: String) -> some View {
+        let isActive = (state.activeMode == mode)
+        return Button {
+            onSelectMode(mode)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: symbol)
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+            }
+            .foregroundStyle(isActive ? .primary : .secondary)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(isActive ? 0.19 : 0.06))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(isActive ? 0.28 : 0.12), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var preferredWidth: CGFloat {
         if state.isLoading {
-            return 260
+            return 280
         }
         if state.isToast {
-            return 330
+            return 340
         }
         let len = state.translatedText.count
         if len < 22 {
-            return 290
-        } else if len < 70 {
             return 350
+        } else if len < 70 {
+            return 385
         } else {
-            return 420
+            return 440
         }
     }
 }
@@ -365,6 +417,7 @@ final class BubblePanelController {
 
     var onRequestReplace: (() -> Void)?
     var onRequestCopy: (() -> Void)?
+    var onRequestSwitchMode: ((BubbleActionMode) -> Void)?
     var onVisibilityChanged: ((Bool, NSRect) -> Void)?
 
     private let panel: FloatingBubblePanel
@@ -384,6 +437,7 @@ final class BubblePanelController {
 
         var replaceHandler: (() -> Void)?
         var copyHandler: (() -> Void)?
+        var modeHandler: ((BubbleActionMode) -> Void)?
 
         let useNativeGlass: Bool
         if #available(macOS 26.0, *) {
@@ -396,7 +450,8 @@ final class BubblePanelController {
             state: state,
             usesNativeGlassContainer: useNativeGlass,
             onReplace: { replaceHandler?() },
-            onCopy: { copyHandler?() }
+            onCopy: { copyHandler?() },
+            onSelectMode: { mode in modeHandler?(mode) }
         )
         let hosting = FirstMouseHostingView(rootView: rootSwiftUIView)
         self.hostingView = hosting
@@ -416,20 +471,36 @@ final class BubblePanelController {
         copyHandler = { [weak self] in
             self?.onRequestCopy?()
         }
+        modeHandler = { [weak self] mode in
+            self?.onRequestSwitchMode?(mode)
+        }
     }
 
     var currentFrame: NSRect {
         lastVisualFrame
     }
 
-    func showLoading(sourceText: String, near point: NSPoint) {
+    func showLoading(sourceText: String, near point: NSPoint, mode: BubbleActionMode = .translate) {
         cancelAutoDismiss()
         anchorPoint = point
         state.isToast = false
+        state.activeMode = mode
         state.sourceText = sourceText
         state.translatedText = ""
         state.errorMessage = nil
         state.badgeText = ""
+        state.copiedFeedback = false
+        state.autoReplaceQueued = false
+        state.isLoading = true
+        state.isVisible = true
+        presentPanel()
+    }
+
+    func switchToLoading(mode: BubbleActionMode) {
+        cancelAutoDismiss()
+        state.isToast = false
+        state.activeMode = mode
+        state.errorMessage = nil
         state.copiedFeedback = false
         state.autoReplaceQueued = false
         state.isLoading = true
@@ -508,8 +579,8 @@ final class BubblePanelController {
     private func resizeAndPlace() {
         hostingView.layoutSubtreeIfNeeded()
         let fit = hostingView.fittingSize
-        let width = max(260, min(430, ceil(fit.width)))
-        let height = max(50, min(330, ceil(fit.height)))
+        let width = max(280, min(450, ceil(fit.width)))
+        let height = max(50, min(370, ceil(fit.height)))
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorPoint) })
             ?? NSScreen.main

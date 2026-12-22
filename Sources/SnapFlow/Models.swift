@@ -236,6 +236,46 @@ struct TranslationResult {
     let providerLabel: String
 }
 
+enum RewriteStyle: String, CaseIterable, Identifiable {
+    case natural = "natural"
+    case concise = "concise"
+    case polite = "polite"
+
+    var id: String { rawValue }
+
+    var buttonTitle: String {
+        switch self {
+        case .natural: return "润色更自然"
+        case .concise: return "更简洁"
+        case .polite: return "更客气"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .natural: return "润色 · 自然"
+        case .concise: return "改写 · 简洁"
+        case .polite: return "改写 · 客气"
+        }
+    }
+
+    var instruction: String {
+        switch self {
+        case .natural:
+            return "Rewrite the user's text in the SAME language so it reads much more natural, fluent, and idiomatic while keeping the exact original meaning."
+        case .concise:
+            return "Rewrite the user's text in the SAME language to be noticeably shorter, sharper, and more concise without losing key information."
+        case .polite:
+            return "Rewrite the user's text in the SAME language in a warm, polite, tactful, and professional tone suitable for messages or emails."
+        }
+    }
+}
+
+enum BubbleActionMode: Equatable {
+    case translate
+    case rewrite(RewriteStyle)
+}
+
 enum HotkeyAction: String, CaseIterable, Identifiable, Codable {
     case areaScreenshot = "area_screenshot"
     case scrollScreenshot = "scroll_screenshot"
@@ -659,6 +699,7 @@ final class BubbleState: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var isToast: Bool = false
     @Published var autoReplaceQueued: Bool = false
+    @Published var activeMode: BubbleActionMode = .translate
     @Published var sourceText: String = ""
     @Published var translatedText: String = ""
     @Published var errorMessage: String? = nil

@@ -81,6 +81,16 @@ final class ClipboardPanelViewModel: ObservableObject {
     @Published var confirmClear: Bool = false
     @Published var starPickerItemID: UUID? = nil
     @Published var focusTrigger: Int = 0
+    @Published var collageMode: Bool = false
+    @Published var collageSelectedIDs: [UUID] = []
+
+    func toggleCollageSelection(for id: UUID) {
+        if let idx = collageSelectedIDs.firstIndex(of: id) {
+            collageSelectedIDs.remove(at: idx)
+        } else if collageSelectedIDs.count < 8 {
+            collageSelectedIDs.append(id)
+        }
+    }
 
     func filteredItems(from storeItems: [ClipboardItem]) -> [ClipboardItem] {
         let modeFiltered: [ClipboardItem]
@@ -150,8 +160,10 @@ struct ClipboardSidePreviewView: View {
     @ObservedObject var state: ClipboardPreviewState
     let usesNativeGlassContainer: Bool
     let onTranslate: (ClipboardItem) -> Void
+    let onPlainPaste: (ClipboardItem) -> Void
     let onPinImage: (ClipboardItem) -> Void
     let onOCRImage: (ClipboardItem) -> Void
+    let onUpscaleImage: (ClipboardItem) -> Void
 
     private let cornerRadius: CGFloat = 20
 
@@ -238,6 +250,25 @@ struct ClipboardSidePreviewView: View {
                             .buttonStyle(.plain)
                             .help("识别图片中的文字或二维码，并可一键翻译")
 
+                            Button {
+                                onUpscaleImage(item)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 10.5))
+                                    Text("变清晰")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color.primary.opacity(0.13))
+                                .clipShape(Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("本地 AI 超分变高清 / 文字锐化")
+
                             previewStarBar(for: item)
                         }
                         .padding(.horizontal, 12)
@@ -265,6 +296,34 @@ struct ClipboardSidePreviewView: View {
                             previewStarBar(for: item)
 
                             Spacer(minLength: 6)
+
+                            Button {
+                                onPlainPaste(item)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("⌥↵")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.14))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    Text("纯文本粘贴")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color.primary.opacity(0.10))
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                                        .allowsHitTesting(false)
+                                )
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("清除网页字体颜色背景，以干净纯文本粘贴（快捷键 ⌥↵）")
 
                             Button {
                                 onTranslate(item)
@@ -373,9 +432,12 @@ struct ClipboardHistoryView: View {
     @ObservedObject var vm: ClipboardPanelViewModel
     let usesNativeGlassContainer: Bool
     let onSelectItem: (ClipboardItem) -> Void
+    let onPlainPasteItem: (ClipboardItem) -> Void
     let onTranslateItem: (ClipboardItem) -> Void
     let onPinImageItem: (ClipboardItem) -> Void
     let onOCRImageItem: (ClipboardItem) -> Void
+    let onUpscaleImageItem: (ClipboardItem) -> Void
+    let onCollageImages: ([UUID], ClipboardHistoryStore.CollageDirection) -> Void
     let onHighlightChanged: (ClipboardItem?) -> Void
     let onClose: () -> Void
 
@@ -549,7 +611,33 @@ struct ClipboardHistoryView: View {
 
                 Spacer()
 
-                Text("Tab 切换 · \(displayedItems.count) 条")
+                let imageTotal = store.items.filter { $0.kind == .image }.count
+                if imageTotal >= 2 {
+                    Button {
+                        vm.collageMode.toggle()
+                        vm.collageSelectedIDs.removeAll()
+                        if vm.collageMode {
+                            vm.filterMode = .image
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: vm.collageMode ? "xmark" : "rectangle.split.2x1")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(vm.collageMode ? "退出拼图" : "多图拼图")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(vm.collageMode ? .white : .primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(vm.collageMode ? Color.accentColor : Color.primary.opacity(0.09))
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("勾选 2~8 张图片，一键竖拼长图或横拼对比图")
+                }
+
+                Text("\(displayedItems.count) 条")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -684,10 +772,21 @@ struct ClipboardHistoryView: View {
 
     private func rowView(item: ClipboardItem, index: Int, isSelected: Bool) -> some View {
         let isShowingStarPicker = (vm.starPickerItemID == item.id)
+        let collageOrder = vm.collageSelectedIDs.firstIndex(of: item.id).map { $0 + 1 }
 
         return HStack(spacing: 9) {
             ZStack {
-                if item.isPinned {
+                if vm.collageMode && item.kind == .image {
+                    if let order = collageOrder {
+                        Text("\(order)")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                    } else {
+                        Image(systemName: "circle")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if item.isPinned {
                     Image(systemName: "pin.fill")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.primary)
@@ -702,7 +801,11 @@ struct ClipboardHistoryView: View {
                 }
             }
             .frame(width: 26, height: 22)
-            .background(Color.primary.opacity(item.isPinned ? 0.14 : 0.07))
+            .background(
+                (vm.collageMode && collageOrder != nil)
+                    ? Color.accentColor
+                    : Color.primary.opacity(item.isPinned ? 0.14 : 0.07)
+            )
             .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
 
             if item.kind == .image {
@@ -914,71 +1017,125 @@ struct ClipboardHistoryView: View {
         }
         .onTapGesture {
             vm.selectedIndex = index
-            onSelectItem(item)
+            if vm.collageMode && item.kind == .image {
+                vm.toggleCollageSelection(for: item.id)
+            } else {
+                onSelectItem(item)
+            }
         }
     }
 
     private var footerBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                vm.autoPasteEnabled.toggle()
-                AppSettings.shared.clipboardAutoPaste = vm.autoPasteEnabled
-            } label: {
-                HStack(spacing: 4) {
-                    Text("↵")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    Text(vm.autoPasteEnabled ? "直接粘贴" : "仅复制")
-                        .font(.system(size: 11, weight: .medium))
+        Group {
+            if vm.collageMode {
+                HStack(spacing: 8) {
+                    Text(vm.collageSelectedIDs.isEmpty ? "请点选 2 张以上图片" : "已选 \(vm.collageSelectedIDs.count) 张")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    Button {
+                        onCollageImages(vm.collageSelectedIDs, .vertical)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "rectangle.split.1x2")
+                                .font(.system(size: 10.5))
+                            Text("竖拼长图")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(vm.collageSelectedIDs.count >= 2 ? Color(red: 0.14, green: 0.68, blue: 0.34) : Color.gray.opacity(0.4))
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.collageSelectedIDs.count < 2)
+
+                    Button {
+                        onCollageImages(vm.collageSelectedIDs, .horizontal)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 10.5))
+                            Text("横拼对比")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(vm.collageSelectedIDs.count >= 2 ? Color.accentColor : Color.gray.opacity(0.4))
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.collageSelectedIDs.count < 2)
                 }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(Color.primary.opacity(0.11))
-                .clipShape(Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("点击切换：选中记录后自动粘贴 / 仅复制到剪贴板")
-
-            Text("⌥1~4 星标 · ⌥P 置顶")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            Spacer()
-
-            if vm.confirmClear {
-                Button {
-                    store.clearUnpinned()
-                    vm.confirmClear = false
-                    vm.selectedIndex = 0
-                } label: {
-                    Text("确认清空?")
-                        .font(.system(size: 11, weight: .semibold))
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        vm.autoPasteEnabled.toggle()
+                        AppSettings.shared.clipboardAutoPaste = vm.autoPasteEnabled
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("↵")
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            Text(vm.autoPasteEnabled ? "直接粘贴" : "仅复制")
+                                .font(.system(size: 11, weight: .medium))
+                        }
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
-                        .background(Color.orange.opacity(0.30))
+                        .background(Color.primary.opacity(0.11))
                         .clipShape(Capsule())
                         .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    vm.confirmClear = true
-                } label: {
-                    Text("清空普通")
-                        .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击切换：选中记录后自动粘贴 / 仅复制到剪贴板")
+
+                    Text("⌥↵ 纯文本 · ⌥1~4 星标")
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Color.primary.opacity(0.07))
-                        .clipShape(Capsule())
-                        .contentShape(Capsule())
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    if vm.confirmClear {
+                        Button {
+                            store.clearUnpinned()
+                            vm.confirmClear = false
+                            vm.selectedIndex = 0
+                        } label: {
+                            Text("确认清空?")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color.orange.opacity(0.30))
+                                .clipShape(Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            vm.confirmClear = true
+                        } label: {
+                            Text("清空普通")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color.primary.opacity(0.07))
+                                .clipShape(Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.items.allSatisfy { $0.isProtected })
+                        .help("清空未置顶、未打星标的普通记录")
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(store.items.allSatisfy { $0.isProtected })
-                .help("清空未置顶、未打星标的普通记录")
             }
         }
         .padding(.horizontal, 14)
@@ -1012,10 +1169,12 @@ final class ClipboardHistoryPanelController {
     let viewModel = ClipboardPanelViewModel()
     private let previewState = ClipboardPreviewState()
 
-    var onPasteItem: ((ClipboardItem, NSRunningApplication?) -> Void)?
+    var onPasteItem: ((ClipboardItem, NSRunningApplication?, Bool) -> Void)?
     var onTranslateItem: ((ClipboardItem, NSPoint) -> Void)?
     var onPinImageItem: ((ClipboardItem) -> Void)?
     var onOCRImageItem: ((ClipboardItem, NSPoint) -> Void)?
+    var onUpscaleImageItem: ((ClipboardItem) -> Void)?
+    var onCollageImages: (([UUID], ClipboardHistoryStore.CollageDirection) -> Void)?
     var onVisibilityChanged: ((Bool, [NSRect]) -> Void)?
 
     private let mainContentSize = NSSize(width: 420, height: 560)
@@ -1062,9 +1221,12 @@ final class ClipboardHistoryPanelController {
         self.previewPanel = ClipboardPreviewPanel(contentRect: previewWinRect)
 
         var selectHandler: ((ClipboardItem) -> Void)?
+        var plainPasteHandler: ((ClipboardItem) -> Void)?
         var translateHandler: ((ClipboardItem) -> Void)?
         var pinImageHandler: ((ClipboardItem) -> Void)?
         var ocrImageHandler: ((ClipboardItem) -> Void)?
+        var upscaleImageHandler: ((ClipboardItem) -> Void)?
+        var collageHandler: (([UUID], ClipboardHistoryStore.CollageDirection) -> Void)?
         var highlightHandler: ((ClipboardItem?) -> Void)?
         var closeHandler: (() -> Void)?
 
@@ -1080,9 +1242,12 @@ final class ClipboardHistoryPanelController {
             vm: viewModel,
             usesNativeGlassContainer: useNativeGlass,
             onSelectItem: { item in selectHandler?(item) },
+            onPlainPasteItem: { item in plainPasteHandler?(item) },
             onTranslateItem: { item in translateHandler?(item) },
             onPinImageItem: { item in pinImageHandler?(item) },
             onOCRImageItem: { item in ocrImageHandler?(item) },
+            onUpscaleImageItem: { item in upscaleImageHandler?(item) },
+            onCollageImages: { ids, dir in collageHandler?(ids, dir) },
             onHighlightChanged: { item in highlightHandler?(item) },
             onClose: { closeHandler?() }
         )
@@ -1104,8 +1269,10 @@ final class ClipboardHistoryPanelController {
             state: previewState,
             usesNativeGlassContainer: useNativeGlass,
             onTranslate: { item in translateHandler?(item) },
+            onPlainPaste: { item in plainPasteHandler?(item) },
             onPinImage: { item in pinImageHandler?(item) },
-            onOCRImage: { item in ocrImageHandler?(item) }
+            onOCRImage: { item in ocrImageHandler?(item) },
+            onUpscaleImage: { item in upscaleImageHandler?(item) }
         )
         let previewHosting = FirstMouseHostingView(rootView: previewView)
         self.previewHostingView = previewHosting
@@ -1120,7 +1287,10 @@ final class ClipboardHistoryPanelController {
         self.previewGlassView = previewAttached.glassView
 
         selectHandler = { [weak self] item in
-            self?.commitSelection(item)
+            self?.commitSelection(item, plainTextOnly: false)
+        }
+        plainPasteHandler = { [weak self] item in
+            self?.commitSelection(item, plainTextOnly: true)
         }
         translateHandler = { [weak self] item in
             self?.commitTranslate(item)
@@ -1130,6 +1300,12 @@ final class ClipboardHistoryPanelController {
         }
         ocrImageHandler = { [weak self] item in
             self?.commitOCRImage(item)
+        }
+        upscaleImageHandler = { [weak self] item in
+            self?.commitUpscaleImage(item)
+        }
+        collageHandler = { [weak self] ids, dir in
+            self?.commitCollage(ids: ids, direction: dir)
         }
         highlightHandler = { [weak self] item in
             self?.updateSidePreview(for: item)
@@ -1179,6 +1355,8 @@ final class ClipboardHistoryPanelController {
         viewModel.selectedIndex = 0
         viewModel.confirmClear = false
         viewModel.starPickerItemID = nil
+        viewModel.collageMode = false
+        viewModel.collageSelectedIDs.removeAll()
         viewModel.autoPasteEnabled = AppSettings.shared.clipboardAutoPaste
 
         positionNearMouse()
@@ -1346,10 +1524,10 @@ final class ClipboardHistoryPanelController {
         )
     }
 
-    private func commitSelection(_ item: ClipboardItem) {
+    private func commitSelection(_ item: ClipboardItem, plainTextOnly: Bool) {
         let targetApp = previousApp
         hide(restorePreviousApp: false)
-        onPasteItem?(item, targetApp)
+        onPasteItem?(item, targetApp, plainTextOnly)
     }
 
     private func commitTranslate(_ item: ClipboardItem) {
@@ -1367,6 +1545,16 @@ final class ClipboardHistoryPanelController {
         let anchor = NSEvent.mouseLocation
         hide(restorePreviousApp: false)
         onOCRImageItem?(item, anchor)
+    }
+
+    private func commitUpscaleImage(_ item: ClipboardItem) {
+        hide(restorePreviousApp: false)
+        onUpscaleImageItem?(item)
+    }
+
+    private func commitCollage(ids: [UUID], direction: ClipboardHistoryStore.CollageDirection) {
+        hide(restorePreviousApp: false)
+        onCollageImages?(ids, direction)
     }
 
     private func installLocalKeyMonitor() {
@@ -1410,7 +1598,13 @@ final class ClipboardHistoryPanelController {
 
             if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
                 if self.viewModel.selectedIndex >= 0, self.viewModel.selectedIndex < list.count {
-                    self.commitSelection(list[self.viewModel.selectedIndex])
+                    let item = list[self.viewModel.selectedIndex]
+                    if self.viewModel.collageMode && item.kind == .image {
+                        self.viewModel.toggleCollageSelection(for: item.id)
+                    } else {
+                        let plainOnly = mods.contains(.option)
+                        self.commitSelection(item, plainTextOnly: plainOnly)
+                    }
                 }
                 return nil
             }
@@ -1460,7 +1654,7 @@ final class ClipboardHistoryPanelController {
 
             if mods == [.command], let idx = self.numberKeyCodes.firstIndex(of: event.keyCode) {
                 if idx < list.count {
-                    self.commitSelection(list[idx])
+                    self.commitSelection(list[idx], plainTextOnly: false)
                 }
                 return nil
             }

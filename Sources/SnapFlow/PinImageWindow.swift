@@ -10,6 +10,7 @@ final class PinImageWindow: NSPanel {
     let naturalSize: NSSize
 
     var onRequestOCR: ((CGImage, NSPoint, Bool) -> Void)?
+    var onRequestUpscale: ((CGImage, NSSize) -> Void)?
     var onToast: ((String) -> Void)?
     var onClosed: ((UUID) -> Void)?
 
@@ -55,6 +56,7 @@ final class PinImageWindow: NSPanel {
         }
         contentContainer.onCopy = { [weak self] in self?.copyImage() }
         contentContainer.onOCR = { [weak self] autoTranslate in self?.runOCR(autoTranslate: autoTranslate) }
+        contentContainer.onUpscale = { [weak self] in self?.runUpscale() }
         contentContainer.onSavePNG = { [weak self] in self?.save(asPDF: false) }
         contentContainer.onSavePDF = { [weak self] in self?.save(asPDF: true) }
         contentContainer.onSetScale = { [weak self] s in self?.setZoomScale(s) }
@@ -142,6 +144,11 @@ final class PinImageWindow: NSPanel {
         onRequestOCR?(cg, anchor, autoTranslate)
     }
 
+    private func runUpscale() {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        onRequestUpscale?(cg, naturalSize)
+    }
+
     private func save(asPDF: Bool) {
         let forcePanel = NSEvent.modifierFlags.contains(.option)
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
@@ -170,6 +177,7 @@ private final class PinContentView: NSView {
     var onScrollZoom: ((CGFloat, Bool) -> Void)?
     var onCopy: (() -> Void)?
     var onOCR: ((Bool) -> Void)?
+    var onUpscale: (() -> Void)?
     var onSavePNG: (() -> Void)?
     var onSavePDF: (() -> Void)?
     var onSetScale: ((CGFloat) -> Void)?
@@ -270,6 +278,7 @@ private final class PinContentView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
         menu.addItem(makeItem("拷贝图片（⌘C）", action: #selector(handleCopy)))
+        menu.addItem(makeItem("AI 糊图变高清 / 文字锐化…", action: #selector(handleUpscale)))
         menu.addItem(makeItem("识别图中文字 / 二维码 (OCR)", action: #selector(handleOCR)))
         menu.addItem(makeItem("识字并直接翻译", action: #selector(handleTranslate)))
         menu.addItem(.separator())
@@ -368,6 +377,7 @@ private final class PinContentView: NSView {
     }
 
     @objc private func handleCopy() { onCopy?() }
+    @objc private func handleUpscale() { onUpscale?() }
     @objc private func handleOCR() { onOCR?(false) }
     @objc private func handleTranslate() { onOCR?(true) }
     @objc private func handleSavePNG() { onSavePNG?() }
@@ -392,6 +402,7 @@ final class PinImageManager {
     static let shared = PinImageManager()
 
     var onRequestOCR: ((CGImage, NSPoint, Bool) -> Void)?
+    var onRequestUpscale: ((CGImage, NSSize) -> Void)?
     var onToast: ((String) -> Void)?
 
     private var windows: [PinImageWindow] = []
@@ -431,6 +442,9 @@ final class PinImageManager {
         let win = PinImageWindow(image: image, screenRect: targetRect)
         win.onRequestOCR = { [weak self] cg, pt, autoTrans in
             self?.onRequestOCR?(cg, pt, autoTrans)
+        }
+        win.onRequestUpscale = { [weak self] cg, size in
+            self?.onRequestUpscale?(cg, size)
         }
         win.onToast = { [weak self] msg in
             self?.onToast?(msg)

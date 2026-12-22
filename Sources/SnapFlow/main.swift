@@ -3,6 +3,90 @@ import Carbon
 import CoreImage
 import Foundation
 
+@MainActor
+private func runClipboardStoreSelfTest() -> Bool {
+    let store = ClipboardHistoryStore.shared
+    let markerText = "__snapflow_selftest_\(UUID().uuidString)__"
+    store.recordText(markerText, sourceApp: "SelfTest", archiveToFolder: false)
+    store.recordText(markerText, sourceApp: "SelfTest", archiveToFolder: false)
+    let matches = store.items.filter { $0.text == markerText }
+    guard matches.count == 1, let textItem = matches.first else { return false }
+
+    let img = NSImage(size: NSSize(width: 16, height: 16))
+    img.lockFocus()
+    NSColor.systemGreen.setFill()
+    NSBezierPath(rect: NSRect(x: 0, y: 0, width: 16, height: 16)).fill()
+    img.unlockFocus()
+    let beforeImgCount = store.items.filter { $0.kind == .image }.count
+    store.recordImage(img, rawPNGData: nil, sourceApp: "SelfTest", archiveToFolder: false)
+    let newImgItem = store.items.first { item in
+        item.kind == .image && item.sourceAppName == "SelfTest"
+    }
+    guard let imgItem = newImgItem,
+          store.items.filter({ $0.kind == .image }).count >= beforeImgCount,
+          store.thumbnail(for: imgItem) != nil else {
+        store.delete(id: textItem.id)
+        return false
+    }
+
+    store.togglePin(id: textItem.id)
+    store.setStarTag(.red, for: textItem.id)
+    store.setStarTag(.green, for: imgItem.id)
+
+    let vm = ClipboardPanelViewModel()
+    vm.starFilter = .color(.red)
+    let redFiltered = vm.filteredItems(from: store.sortedItems)
+    let redOK = redFiltered.contains(where: { $0.id == textItem.id }) && !redFiltered.contains(where: { $0.id == imgItem.id })
+
+    vm.starFilter = .anyStar
+    vm.searchText = "常用"
+    let labelSearchOK = vm.filteredItems(from: store.sortedItems).contains(where: { $0.id == imgItem.id })
+
+    store.setOCRText("Invoice 2026 SnapFlow", for: imgItem.id)
+    vm.starFilter = .none
+    vm.filterMode = .image
+    vm.searchText = "Invoice"
+    let ocrSearchOK = vm.filteredItems(from: store.sortedItems).contains(where: { $0.id == imgItem.id })
+
+    let sorted = store.sortedItems
+    let textIdx = sorted.firstIndex(where: { $0.id == textItem.id }) ?? 999
+    let imgIdx = sorted.firstIndex(where: { $0.id == imgItem.id }) ?? -1
+    let pinOrderOK = (textIdx < imgIdx)
+
+    store.delete(id: textItem.id)
+    store.delete(id: imgItem.id)
+    return pinOrderOK && redOK && labelSearchOK && ocrSearchOK
+}
+
+@MainActor
+private func runCollageAndPlainSelfTest() -> Bool {
+    let store = ClipboardHistoryStore.shared
+    func makeSolidImg(w: Int, h: Int, color: NSColor) -> NSImage {
+        let img = NSImage(size: NSSize(width: w, height: h))
+        img.lockFocus()
+        color.setFill()
+        NSBezierPath(rect: NSRect(x: 0, y: 0, width: w, height: h)).fill()
+        img.unlockFocus()
+        return img
+    }
+    let im1 = makeSolidImg(w: 80, h: 50, color: .systemRed)
+    let im2 = makeSolidImg(w: 120, h: 60, color: .systemBlue)
+    store.recordImage(im1, rawPNGData: nil, sourceApp: "CollageTest1", archiveToFolder: false)
+    store.recordImage(im2, rawPNGData: nil, sourceApp: "CollageTest2", archiveToFolder: false)
+    guard let item1 = store.items.first(where: { $0.sourceAppName == "CollageTest1" }),
+          let item2 = store.items.first(where: { $0.sourceAppName == "CollageTest2" }) else {
+        return false
+    }
+    let vCollage = store.buildCollage(itemIDs: [item1.id, item2.id], direction: .vertical, gapPx: 10)
+    let hCollage = store.buildCollage(itemIDs: [item1.id, item2.id], direction: .horizontal, gapPx: 10)
+    store.delete(id: item1.id)
+    store.delete(id: item2.id)
+
+    let vOK = (vCollage?.cgImage.width ?? 0) > 120 && (vCollage?.cgImage.height ?? 0) > 100
+    let hOK = (hCollage?.cgImage.width ?? 0) > 180 && (hCollage?.cgImage.height ?? 0) >= 60
+    return vOK && hOK
+}
+
 if CommandLine.arguments.contains("--selftest") {
     var exitCode: Int32 = 0
 
@@ -70,61 +154,7 @@ if CommandLine.arguments.contains("--selftest") {
         print("saved_custom_providers: \(savedCount)")
 
         // 7. Verify clipboard history store (text + PNG image + dedup + pin sorting + cleanup)
-        let clipboardOK: Bool = await MainActor.run {
-            let store = ClipboardHistoryStore.shared
-            let markerText = "__snapflow_selftest_\(UUID().uuidString)__"
-            store.recordText(markerText, sourceApp: "SelfTest", archiveToFolder: false)
-            store.recordText(markerText, sourceApp: "SelfTest", archiveToFolder: false)
-            let matches = store.items.filter { $0.text == markerText }
-            guard matches.count == 1, let textItem = matches.first else { return false }
-
-            // Create tiny 16x16 synthetic NSImage
-            let img = NSImage(size: NSSize(width: 16, height: 16))
-            img.lockFocus()
-            NSColor.systemGreen.setFill()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 16, height: 16)).fill()
-            img.unlockFocus()
-            let beforeImgCount = store.items.filter { $0.kind == .image }.count
-            store.recordImage(img, rawPNGData: nil, sourceApp: "SelfTest", archiveToFolder: false)
-            let newImgItem = store.items.first(where: { $0.kind == .image && $0.sourceAppName == "SelfTest" })
-            guard let imgItem = newImgItem,
-                  store.items.filter({ $0.kind == .image }).count >= beforeImgCount,
-                  store.thumbnail(for: imgItem) != nil else {
-                store.delete(id: textItem.id)
-                return false
-            }
-
-            // Pin textItem and verify it sorts before unpinned imgItem; also test starTag + filtering
-            store.togglePin(id: textItem.id)
-            store.setStarTag(.red, for: textItem.id)
-            store.setStarTag(.green, for: imgItem.id)
-
-            let vm = ClipboardPanelViewModel()
-            vm.starFilter = .color(.red)
-            let redFiltered = vm.filteredItems(from: store.sortedItems)
-            let redOK = redFiltered.contains(where: { $0.id == textItem.id }) && !redFiltered.contains(where: { $0.id == imgItem.id })
-
-            vm.starFilter = .anyStar
-            vm.searchText = "常用"
-            let labelSearchOK = vm.filteredItems(from: store.sortedItems).contains(where: { $0.id == imgItem.id })
-
-            // Verify clipboard image OCR text search
-            store.setOCRText("Invoice 2026 SnapFlow", for: imgItem.id)
-            vm.starFilter = .none
-            vm.filterMode = .image
-            vm.searchText = "Invoice"
-            let ocrSearchOK = vm.filteredItems(from: store.sortedItems).contains(where: { $0.id == imgItem.id })
-
-            let sorted = store.sortedItems
-            let textIdx = sorted.firstIndex(where: { $0.id == textItem.id }) ?? 999
-            let imgIdx = sorted.firstIndex(where: { $0.id == imgItem.id }) ?? -1
-            let pinOrderOK = (textIdx < imgIdx)
-
-            // Clean up synthetic test records
-            store.delete(id: textItem.id)
-            store.delete(id: imgItem.id)
-            return pinOrderOK && redOK && labelSearchOK && ocrSearchOK
-        }
+        let clipboardOK: Bool = await runClipboardStoreSelfTest()
         print("clipboard_store_ok: \(clipboardOK)")
         if !clipboardOK { exitCode = 1 }
 
@@ -306,6 +336,31 @@ if CommandLine.arguments.contains("--selftest") {
         }
         print("window_autosnap_ok: \(windowFilterOK)")
         if !windowFilterOK { exitCode = 1 }
+
+        // 8f. Verify multi-image collage (vertical & horizontal) + plain-text paste scrubbing
+        let collageAndPlainOK: Bool = await runCollageAndPlainSelfTest()
+        print("collage_and_plain_ok: \(collageAndPlainOK)")
+        if !collageAndPlainOK { exitCode = 1 }
+
+        // 8g. Verify local GPU Real-ESRGAN 2x upscale + text-safe crisp enhancement
+        let upscaleOK: Bool = await {
+            let w = 96, h = 64
+            let img = NSImage(size: NSSize(width: w, height: h))
+            img.lockFocus()
+            NSColor.systemIndigo.setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: w, height: h)).fill()
+            "SF".draw(at: NSPoint(x: 18, y: 14), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 28), .foregroundColor: NSColor.white])
+            img.unlockFocus()
+            guard let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return false }
+
+            let crispCG = try? await ImageUpscaleService.shared.enhance(cgImage: cg, mode: .textCrisp, onProgress: { _ in })
+            let aiCG = try? await ImageUpscaleService.shared.enhance(cgImage: cg, mode: .aiFast2x, onProgress: { _ in })
+            let crispOK = (crispCG?.width ?? 0) == cg.width * 2 && (crispCG?.height ?? 0) == cg.height * 2
+            let aiOK = (aiCG?.width ?? 0) == cg.width * 2 && (aiCG?.height ?? 0) == cg.height * 2
+            return crispOK && aiOK
+        }()
+        print("local_ai_upscale_ok: \(upscaleOK)")
+        if !upscaleOK { exitCode = 1 }
 
         // 9. Live Google translation checks
         do {

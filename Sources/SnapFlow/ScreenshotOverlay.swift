@@ -21,6 +21,8 @@ enum AnnotationTool: String, CaseIterable, Identifiable {
     case text
     case step
     case highlight
+    case spotlight
+    case magnifier
 
     var id: String { rawValue }
 
@@ -36,6 +38,8 @@ enum AnnotationTool: String, CaseIterable, Identifiable {
         case .text: return "textformat"
         case .step: return "1.circle.fill"
         case .highlight: return "highlighter"
+        case .spotlight: return "lightbulb.max"
+        case .magnifier: return "plus.magnifyingglass"
         }
     }
 
@@ -51,12 +55,14 @@ enum AnnotationTool: String, CaseIterable, Identifiable {
         case .text: return "文字标注（T，快捷键 7）"
         case .step: return "步骤序号（8）"
         case .highlight: return "荧光笔（9）"
+        case .spotlight: return "聚光灯：框内高亮，框外压暗（0）"
+        case .magnifier: return "局部放大镜：拉圆放大细节 2×（M）"
         }
     }
 
     var supportsColor: Bool {
         switch self {
-        case .none, .mosaic: return false
+        case .none, .mosaic, .spotlight, .magnifier: return false
         default: return true
         }
     }
@@ -206,6 +212,7 @@ struct ScreenshotToolbarView: View {
     let onPin: () -> Void
     let onOCR: () -> Void
     let onTranslate: () -> Void
+    let onUpscaleHD: () -> Void
     let onToggleRoundedShadow: () -> Void
     let onSavePNG: () -> Void
     let onSavePDF: () -> Void
@@ -215,7 +222,7 @@ struct ScreenshotToolbarView: View {
     private let cornerRadius: CGFloat = 15
 
     private let drawTools: [AnnotationTool] = [
-        .rectangle, .ellipse, .line, .arrow, .pen, .mosaic, .text, .step, .highlight
+        .rectangle, .ellipse, .line, .arrow, .pen, .mosaic, .text, .step, .highlight, .spotlight, .magnifier
     ]
 
     var body: some View {
@@ -266,6 +273,7 @@ struct ScreenshotToolbarView: View {
                 toolbarPillButton(symbol: "pin", label: "贴图", active: false, help: "钉在桌面置顶（P）", action: onPin)
                 toolbarPillButton(symbol: "text.viewfinder", label: "OCR", active: false, help: "离线识别文字 / 二维码（O）", action: onOCR)
                 toolbarPillButton(symbol: "translate", label: "直译", active: false, help: "识字并直接翻译（T）", action: onTranslate)
+                toolbarPillButton(symbol: "sparkles", label: "变清晰", active: false, help: "本地 AI 超分变高清 / 文字锐化（E）", action: onUpscaleHD)
 
                 barDivider
 
@@ -809,7 +817,8 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             ctx.saveGState()
             ctx.scaleBy(x: scale, y: scale)
             ctx.translateBy(x: -sel.minX, y: -sel.minY)
-            for item in annotations {
+            drawSpotlightOverlay(items: annotations, live: nil, in: sel, ctx: ctx)
+            for item in annotations where item.tool != .spotlight {
                 drawAnnotation(item, in: ctx)
             }
             ctx.restoreGState()
@@ -1230,12 +1239,14 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         if let sel = selectionRect {
             ctx.saveGState()
             ctx.clip(to: sel)
+            drawSpotlightOverlay(items: annotations, live: activeStroke, in: sel, ctx: ctx)
             for (idx, item) in annotations.enumerated() {
+                if item.tool == .spotlight { continue }
                 // Hide original text temporarily while re-editing it in-place
                 if editingTextIndex == idx { continue }
                 drawAnnotation(item, in: ctx, isLivePreview: false)
             }
-            if let live = activeStroke {
+            if let live = activeStroke, live.tool != .spotlight {
                 drawAnnotation(live, in: ctx, isLivePreview: true)
             }
             // Subtle dashed outline around hovered or selected draggable annotation (UI-only, never exported!)
@@ -1445,8 +1456,110 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 at: NSPoint(x: item.startPoint.x - size.width * 0.5, y: item.startPoint.y - size.height * 0.5),
                 withAttributes: attrs
             )
+
+        case .spotlight:
+            // Handled cohesively by drawSpotlightOverlay so multiple spotlights brighten cleanly
+            break
+
+        case .magnifier:
+            let center = item.startPoint
+            let radius = max(18, hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y))
+            let zoomFactor: CGFloat = item.mosaicTier == 0 ? 1.75 : (item.mosaicTier == 2 ? 3.0 : 2.2)
+            let circleRect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            let circlePath = CGPath(ellipseIn: circleRect, transform: nil)
+
+            // Outer soft shadow
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 12, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+            ctx.addPath(circlePath)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.15).cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            // Magnified 2x crystal crop from Retina snapshot
+            let srcHalf = radius / zoomFactor
+            let scale = snapshot.backingScale
+            let pxX = (center.x - srcHalf) * scale
+            let pxY = (bounds.height - (center.y + srcHalf)) * scale
+            let pxSpan = (srcHalf * 2) * scale
+            let imgW = CGFloat(snapshot.cgImage.width)
+            let imgH = CGFloat(snapshot.cgImage.height)
+            let clampedX = max(0, min(imgW - 2, pxX))
+            let clampedY = max(0, min(imgH - 2, pxY))
+            let clampedW = max(2, min(imgW - clampedX, pxSpan))
+            let clampedH = max(2, min(imgH - clampedY, pxSpan))
+
+            ctx.saveGState()
+            ctx.addPath(circlePath)
+            ctx.clip()
+            ctx.interpolationQuality = .high
+            if let zoomedCG = snapshot.cgImage.cropping(to: CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)) {
+                ctx.draw(zoomedCG, in: circleRect)
+            }
+            // Subtle top-left glass specular sheen
+            let sheenRect = NSRect(x: circleRect.minX + radius * 0.18, y: circleRect.midY + radius * 0.12, width: radius * 1.4, height: radius * 0.72)
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.11).cgColor)
+            ctx.fillEllipse(in: sheenRect)
+            ctx.restoreGState()
+
+            // Liquid Glass double rim border
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+            ctx.setLineWidth(2.6)
+            ctx.strokeEllipse(in: circleRect)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.22, green: 0.65, blue: 1.0, alpha: 0.75).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.strokeEllipse(in: circleRect.insetBy(dx: -1.6, dy: -1.6))
+            ctx.restoreGState()
         }
 
+        ctx.restoreGState()
+    }
+
+    private func drawSpotlightOverlay(items: [StrokeAnnotation], live: StrokeAnnotation?, in selRect: NSRect, ctx: CGContext) {
+        var spots = items.filter { $0.tool == .spotlight }
+        if let live, live.tool == .spotlight {
+            spots.append(live)
+        }
+        guard !spots.isEmpty else { return }
+
+        // Darken everything inside selection except the spotlight cutouts
+        let path = CGMutablePath()
+        path.addRect(selRect)
+        var cutoutRects: [NSRect] = []
+        for s in spots {
+            let r = NSRect(
+                x: min(s.startPoint.x, s.endPoint.x),
+                y: min(s.startPoint.y, s.endPoint.y),
+                width: abs(s.endPoint.x - s.startPoint.x),
+                height: abs(s.endPoint.y - s.startPoint.y)
+            )
+            if r.width >= 4 && r.height >= 4 {
+                let corner = min(10, min(r.width, r.height) * 0.2)
+                path.addPath(CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil))
+                cutoutRects.append(r)
+            }
+        }
+        guard !cutoutRects.isEmpty else { return }
+
+        // Dim level controlled by last spotlight's strokeTier: 0=light(0.45), 1=medium(0.60), 2=deep(0.76)
+        let tier = spots.last?.mosaicTier ?? 1
+        let dimAlpha: CGFloat = tier == 0 ? 0.45 : (tier == 2 ? 0.76 : 0.60)
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor.black.withAlphaComponent(dimAlpha).cgColor)
+        ctx.fillPath(using: .evenOdd)
+
+        // Subtle luminous white border around each spotlight cutout so focus pops cleanly
+        for r in cutoutRects {
+            let corner = min(10, min(r.width, r.height) * 0.2)
+            let border = CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
+            ctx.addPath(border)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.4)
+            ctx.strokePath()
+        }
         ctx.restoreGState()
     }
 
@@ -1766,13 +1879,16 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         case .step:
             let r = max(12, item.lineWidth * 3.4)
             return NSRect(x: item.startPoint.x - r, y: item.startPoint.y - r, width: r * 2, height: r * 2)
-        case .rectangle, .ellipse, .line, .arrow:
+        case .rectangle, .ellipse, .line, .arrow, .spotlight:
             return NSRect(
                 x: min(item.startPoint.x, item.endPoint.x),
                 y: min(item.startPoint.y, item.endPoint.y),
                 width: max(8, abs(item.endPoint.x - item.startPoint.x)),
                 height: max(8, abs(item.endPoint.y - item.startPoint.y))
             )
+        case .magnifier:
+            let r = max(18, hypot(item.endPoint.x - item.startPoint.x, item.endPoint.y - item.startPoint.y))
+            return NSRect(x: item.startPoint.x - r, y: item.startPoint.y - r, width: r * 2, height: r * 2)
         case .mosaic:
             if item.mosaicShape == .rectangle {
                 return NSRect(
@@ -1839,7 +1955,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 if pointToSegmentDistance(point, item.startPoint, item.endPoint) <= max(10, item.lineWidth + 6) {
                     return idx
                 }
-            case .rectangle, .ellipse:
+            case .rectangle, .ellipse, .spotlight, .magnifier:
                 if box.insetBy(dx: -8, dy: -8).contains(point) {
                     return idx
                 }
@@ -1890,6 +2006,7 @@ final class ScreenshotOverlayController {
     var onRequestOCR: ((CGImage, NSPoint, Bool) -> Void)?
     var onRequestPin: ((NSImage, NSRect) -> Void)?
     var onRequestScrollCapture: ((NSScreen, NSRect) -> Void)?
+    var onRequestUpscale: ((CGImage, NSSize) -> Void)?
 
     private(set) var isActive: Bool = false
 
@@ -2042,6 +2159,7 @@ final class ScreenshotOverlayController {
                 onPin: { [weak self] in self?.performPin() },
                 onOCR: { [weak self] in self?.performOCR(autoTranslate: false) },
                 onTranslate: { [weak self] in self?.performOCR(autoTranslate: true) },
+                onUpscaleHD: { [weak self] in self?.performUpscale() },
                 onToggleRoundedShadow: { [weak self] in
                     guard let self else { return }
                     self.toolbarState.roundedShadowEnabled.toggle()
@@ -2157,6 +2275,15 @@ final class ScreenshotOverlayController {
         )
         teardown()
         onRequestOCR?(result.cgImage, anchor, autoTranslate)
+    }
+
+    private func performUpscale() {
+        guard let result = canvasView?.renderCroppedImage(applyRoundedShadow: false) else {
+            teardown()
+            return
+        }
+        teardown()
+        onRequestUpscale?(result.cgImage, result.pointSize)
     }
 
     private func performSave(asPDF: Bool) {
@@ -2283,6 +2410,9 @@ final class ScreenshotOverlayController {
             case UInt16(kVK_ANSI_7): self.toggleTool(.text); return nil
             case UInt16(kVK_ANSI_8): self.toggleTool(.step); return nil
             case UInt16(kVK_ANSI_9): self.toggleTool(.highlight); return nil
+            case UInt16(kVK_ANSI_0): self.toggleTool(.spotlight); return nil
+            case UInt16(kVK_ANSI_M): self.toggleTool(.magnifier); return nil
+            case UInt16(kVK_ANSI_E): self.performUpscale(); return nil
             case UInt16(kVK_ANSI_P): self.performPin(); return nil
             case UInt16(kVK_ANSI_O): self.performOCR(autoTranslate: false); return nil
             case UInt16(kVK_ANSI_T): self.performOCR(autoTranslate: true); return nil

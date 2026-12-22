@@ -448,6 +448,70 @@ final class TranslationService {
         """
     }
 
+    private func rewriteSystemPrompt(for style: RewriteStyle) -> String {
+        """
+        You are a direct writing & polishing assistant. \(style.instruction)
+        Rules:
+        1. ALWAYS keep the SAME language as the user's input (Chinese stays Chinese, English stays English, etc.). Do NOT translate it into another language.
+        2. Output ONLY the rewritten text itself with no explanations, no bullet lists of options, no prefixes, and no surrounding quotes.
+        3. Preserve line breaks, URLs, numbers, and names.
+        """
+    }
+
+    /// Rewrites/polishes `text` in its original language using either the active custom AI model or the first configured custom AI model.
+    func rewrite(
+        text: String,
+        style: RewriteStyle,
+        engineChoice: ActiveEngineChoice
+    ) async throws -> TranslationResult {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranslationError.emptyInput
+        }
+
+        let selectedProvider: CustomProvider? = await MainActor.run {
+            switch engineChoice {
+            case .custom(let id):
+                return CustomProviderStore.shared.provider(for: id) ?? CustomProviderStore.shared.providers.first
+            case .googleBuiltin:
+                return CustomProviderStore.shared.providers.first
+            }
+        }
+
+        guard let provider = selectedProvider else {
+            throw TranslationError.invalidResponse("AI 改写需要至少配置一个自定义模型（菜单栏 → 添加/管理自定义模型）")
+        }
+
+        let prompt = rewriteSystemPrompt(for: style)
+        let rewritten: String
+        if provider.effectiveProtocol == .anthropic {
+            rewritten = try await callAnthropicChat(
+                systemPrompt: prompt,
+                userText: trimmed,
+                baseURL: provider.effectiveBaseURL,
+                apiKey: provider.apiKey,
+                model: provider.model,
+                temperature: 0.4
+            )
+        } else {
+            rewritten = try await callOpenAICompatibleChat(
+                systemPrompt: prompt,
+                userText: trimmed,
+                baseURL: provider.effectiveBaseURL,
+                apiKey: provider.apiKey,
+                model: provider.model,
+                temperature: 0.4,
+                includeTemperature: true
+            )
+        }
+
+        return TranslationResult(
+            translatedText: rewritten,
+            directionBadge: style.shortBadge,
+            providerLabel: provider.displayName
+        )
+    }
+
     // MARK: - Anthropic Native Messages Client (Claude)
 
     func translateWithAnthropic(
@@ -456,6 +520,24 @@ final class TranslationService {
         baseURL: String,
         apiKey: String,
         model: String
+    ) async throws -> String {
+        try await callAnthropicChat(
+            systemPrompt: translationSystemPrompt(for: target),
+            userText: text,
+            baseURL: baseURL,
+            apiKey: apiKey,
+            model: model,
+            temperature: 0.1
+        )
+    }
+
+    private func callAnthropicChat(
+        systemPrompt: String,
+        userText: String,
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        temperature: Double
     ) async throws -> String {
         let trimmedModel = sanitizeSingleLineToken(model)
         guard !trimmedModel.isEmpty else {
@@ -472,7 +554,7 @@ final class TranslationService {
             throw TranslationError.invalidURL("请检查 Claude 接口地址")
         }
 
-        var request = URLRequest(url: url, timeoutInterval: 12.0)
+        var request = URLRequest(url: url, timeoutInterval: 15.0)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
@@ -481,10 +563,10 @@ final class TranslationService {
         let payload: [String: Any] = [
             "model": trimmedModel,
             "max_tokens": 4096,
-            "temperature": 0.1,
-            "system": translationSystemPrompt(for: target),
+            "temperature": temperature,
+            "system": systemPrompt,
             "messages": [
-                ["role": "user", "content": text]
+                ["role": "user", "content": userText]
             ]
         ]
 
@@ -525,6 +607,26 @@ final class TranslationService {
         model: String,
         includeTemperature: Bool = true
     ) async throws -> String {
+        try await callOpenAICompatibleChat(
+            systemPrompt: translationSystemPrompt(for: target),
+            userText: text,
+            baseURL: baseURL,
+            apiKey: apiKey,
+            model: model,
+            temperature: 0.1,
+            includeTemperature: includeTemperature
+        )
+    }
+
+    private func callOpenAICompatibleChat(
+        systemPrompt: String,
+        userText: String,
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        temperature: Double,
+        includeTemperature: Bool
+    ) async throws -> String {
         let trimmedModel = sanitizeSingleLineToken(model)
         guard !trimmedModel.isEmpty else {
             throw TranslationError.missingModel
@@ -536,12 +638,12 @@ final class TranslationService {
         }
 
         let trimmedKey = sanitizeSingleLineToken(apiKey)
-        var lastError: Error = TranslationError.invalidResponse("翻译请求失败")
+        var lastError: Error = TranslationError.invalidResponse("请求失败")
 
         for (index, candidate) in candidates.enumerated() {
             guard let url = URL(string: "\(candidate)/chat/completions") else { continue }
 
-            var request = URLRequest(url: url, timeoutInterval: 12.0)
+            var request = URLRequest(url: url, timeoutInterval: 15.0)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if !trimmedKey.isEmpty {
@@ -555,12 +657,12 @@ final class TranslationService {
             var payload: [String: Any] = [
                 "model": effectiveModel,
                 "messages": [
-                    ["role": "system", "content": translationSystemPrompt(for: target)],
-                    ["role": "user", "content": text]
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": userText]
                 ]
             ]
             if includeTemperature {
-                payload["temperature"] = 0.1
+                payload["temperature"] = temperature
             }
 
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -590,12 +692,13 @@ final class TranslationService {
                 let body = String(data: data.prefix(200), encoding: .utf8) ?? ""
 
                 if http.statusCode == 400 && includeTemperature && body.lowercased().contains("temperature") {
-                    return try await translateWithOpenAICompatible(
-                        text: text,
-                        target: target,
+                    return try await callOpenAICompatibleChat(
+                        systemPrompt: systemPrompt,
+                        userText: userText,
                         baseURL: candidate,
                         apiKey: trimmedKey,
                         model: trimmedModel,
+                        temperature: temperature,
                         includeTemperature: false
                     )
                 }
