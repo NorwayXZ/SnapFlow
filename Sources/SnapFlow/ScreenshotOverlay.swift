@@ -1,0 +1,2333 @@
+import AppKit
+import Carbon
+import CoreGraphics
+import SwiftUI
+
+enum ScreenshotEntryMode {
+    case full
+    case quickOCR
+    case quickTranslate
+    case directScroll
+}
+
+enum AnnotationTool: String, CaseIterable, Identifiable {
+    case none
+    case rectangle
+    case ellipse
+    case line
+    case arrow
+    case pen
+    case mosaic
+    case text
+    case step
+    case highlight
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .none: return "cursorarrow"
+        case .rectangle: return "rectangle"
+        case .ellipse: return "circle"
+        case .line: return "line.diagonal"
+        case .arrow: return "arrow.up.right"
+        case .pen: return "pencil.tip"
+        case .mosaic: return "checkerboard.rectangle"
+        case .text: return "textformat"
+        case .step: return "1.circle.fill"
+        case .highlight: return "highlighter"
+        }
+    }
+
+    var tooltip: String {
+        switch self {
+        case .none: return "调整选区"
+        case .rectangle: return "矩形（1）"
+        case .ellipse: return "椭圆（2）"
+        case .line: return "直线（3）"
+        case .arrow: return "箭头（4）"
+        case .pen: return "画笔（5）"
+        case .mosaic: return "马赛克 / 模糊（6）"
+        case .text: return "文字标注（T，快捷键 7）"
+        case .step: return "步骤序号（8）"
+        case .highlight: return "荧光笔（9）"
+        }
+    }
+
+    var supportsColor: Bool {
+        switch self {
+        case .none, .mosaic: return false
+        default: return true
+        }
+    }
+}
+
+enum MosaicBrushStyle: String, CaseIterable {
+    case pixelate = "马赛克"
+    case blur = "模糊"
+}
+
+enum MosaicDrawShape: String, CaseIterable {
+    case rectangle = "框选"
+    case brush = "涂抹"
+}
+
+struct AnnotationColorPreset: Identifiable, Equatable {
+    let id: String
+    let nsColor: NSColor
+    let swiftUIColor: Color
+
+    static let all: [AnnotationColorPreset] = [
+        AnnotationColorPreset(id: "red", nsColor: NSColor(srgbRed: 0.96, green: 0.23, blue: 0.23, alpha: 1), swiftUIColor: Color(red: 0.96, green: 0.23, blue: 0.23)),
+        AnnotationColorPreset(id: "orange", nsColor: NSColor(srgbRed: 0.98, green: 0.58, blue: 0.08, alpha: 1), swiftUIColor: Color(red: 0.98, green: 0.58, blue: 0.08)),
+        AnnotationColorPreset(id: "yellow", nsColor: NSColor(srgbRed: 0.98, green: 0.80, blue: 0.08, alpha: 1), swiftUIColor: Color(red: 0.98, green: 0.80, blue: 0.08)),
+        AnnotationColorPreset(id: "green", nsColor: NSColor(srgbRed: 0.14, green: 0.76, blue: 0.36, alpha: 1), swiftUIColor: Color(red: 0.14, green: 0.76, blue: 0.36)),
+        AnnotationColorPreset(id: "blue", nsColor: NSColor(srgbRed: 0.16, green: 0.52, blue: 0.98, alpha: 1), swiftUIColor: Color(red: 0.16, green: 0.52, blue: 0.98)),
+        AnnotationColorPreset(id: "white", nsColor: NSColor(srgbRed: 0.98, green: 0.98, blue: 0.98, alpha: 1), swiftUIColor: Color(red: 0.98, green: 0.98, blue: 0.98)),
+        AnnotationColorPreset(id: "black", nsColor: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.11, alpha: 1), swiftUIColor: Color(red: 0.10, green: 0.10, blue: 0.11))
+    ]
+}
+
+struct StrokeAnnotation {
+    var tool: AnnotationTool
+    var color: NSColor
+    var lineWidth: CGFloat
+    var startPoint: NSPoint
+    var endPoint: NSPoint
+    var points: [NSPoint]
+    var text: String = ""
+    var stepNumber: Int = 1
+    var mosaicStyle: MosaicBrushStyle = .pixelate
+    var mosaicShape: MosaicDrawShape = .rectangle
+    var mosaicTier: Int = 1
+}
+
+// MARK: - Overlay Window & Toolbar State
+
+final class ScreenshotOverlayWindow: NSPanel {
+    init(screen: NSScreen) {
+        super.init(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        self.isFloatingPanel = true
+        self.hidesOnDeactivate = false
+        self.animationBehavior = .none
+        self.level = .screenSaver
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.acceptsMouseMovedEvents = true
+        self.ignoresMouseEvents = false
+        self.setFrame(screen.frame, display: false)
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+final class ScreenshotToolbarPanel: NSPanel {
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.isFloatingPanel = true
+        self.hidesOnDeactivate = false
+        self.animationBehavior = .none
+        self.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class ScreenshotToolbarState: ObservableObject {
+    @Published var activeTool: AnnotationTool = .none
+    @Published var selectedColorID: String = "red"
+    @Published var strokeTier: Int = 1 // 0 = thin, 1 = medium, 2 = thick
+    @Published var mosaicStyle: MosaicBrushStyle = .pixelate
+    @Published var mosaicShape: MosaicDrawShape = .rectangle
+    @Published var canUndo: Bool = false
+    @Published var canRedo: Bool = false
+    @Published var roundedShadowEnabled: Bool = AppSettings.shared.screenshotRoundedShadow
+
+    var activeNSColor: NSColor {
+        AnnotationColorPreset.all.first(where: { $0.id == selectedColorID })?.nsColor ?? AnnotationColorPreset.all[0].nsColor
+    }
+
+    var strokeWidth: CGFloat {
+        switch strokeTier {
+        case 0: return 2.5
+        case 2: return 6.0
+        default: return 3.8
+        }
+    }
+
+    var brushWidth: CGFloat {
+        switch strokeTier {
+        case 0: return 14
+        case 2: return 32
+        default: return 22
+        }
+    }
+
+    var fontSize: CGFloat {
+        switch strokeTier {
+        case 0: return 15
+        case 2: return 26
+        default: return 20
+        }
+    }
+}
+
+struct ScreenshotToolbarView: View {
+    @ObservedObject var state: ScreenshotToolbarState
+    let usesNativeGlassContainer: Bool
+    let onSelectTool: (AnnotationTool) -> Void
+    let onStyleChanged: () -> Void
+    let onUndo: () -> Void
+    let onRedo: () -> Void
+    let onScrollCapture: () -> Void
+    let onPin: () -> Void
+    let onOCR: () -> Void
+    let onTranslate: () -> Void
+    let onToggleRoundedShadow: () -> Void
+    let onSavePNG: () -> Void
+    let onSavePDF: () -> Void
+    let onCancel: () -> Void
+    let onConfirmCopy: () -> Void
+
+    private let cornerRadius: CGFloat = 15
+
+    private let drawTools: [AnnotationTool] = [
+        .rectangle, .ellipse, .line, .arrow, .pen, .mosaic, .text, .step, .highlight
+    ]
+
+    var body: some View {
+        let content = VStack(spacing: 6) {
+            // Main tool + action bar
+            HStack(spacing: 3) {
+                ForEach(drawTools) { tool in
+                    let isOn = (state.activeTool == tool)
+                    if tool == .text {
+                        Button {
+                            onSelectTool(isOn ? .none : tool)
+                        } label: {
+                            Text("T")
+                                .font(.system(size: 14, weight: .bold, design: .serif))
+                                .foregroundStyle(.primary)
+                                .frame(width: 28, height: 26)
+                                .background(isOn ? Color.primary.opacity(0.20) : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(isOn ? Color.primary.opacity(0.32) : Color.clear, lineWidth: 0.8)
+                                        .allowsHitTesting(false)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(tool.tooltip)
+                    } else {
+                        toolbarIconButton(
+                            symbol: tool.symbolName,
+                            active: isOn,
+                            tint: nil,
+                            help: tool.tooltip
+                        ) {
+                            onSelectTool(isOn ? .none : tool)
+                        }
+                    }
+                }
+
+                barDivider
+
+                toolbarIconButton(symbol: "arrow.uturn.backward", active: false, tint: nil, help: "撤销（⌘Z）", disabled: !state.canUndo, action: onUndo)
+                toolbarIconButton(symbol: "arrow.uturn.forward", active: false, tint: nil, help: "重做（⇧⌘Z）", disabled: !state.canRedo, action: onRedo)
+
+                barDivider
+
+                toolbarPillButton(symbol: "arrow.up.and.down.text.horizontal", label: "长截图", active: false, help: "滚动长截图（S）", action: onScrollCapture)
+                toolbarPillButton(symbol: "pin", label: "贴图", active: false, help: "钉在桌面置顶（P）", action: onPin)
+                toolbarPillButton(symbol: "text.viewfinder", label: "OCR", active: false, help: "离线识别文字 / 二维码（O）", action: onOCR)
+                toolbarPillButton(symbol: "translate", label: "直译", active: false, help: "识字并直接翻译（T）", action: onTranslate)
+
+                barDivider
+
+                toolbarPillButton(
+                    symbol: "app.dashed",
+                    label: "圆角",
+                    active: state.roundedShadowEnabled,
+                    help: state.roundedShadowEnabled ? "已开启圆角与柔和阴影（点击关闭）" : "为截图自动加上苹果风圆角与柔和阴影",
+                    action: onToggleRoundedShadow
+                )
+                toolbarPillButton(
+                    symbol: "square.and.arrow.down",
+                    label: "保存",
+                    active: false,
+                    help: "保存 PNG 到默认文件夹（⌘S；按住 ⌥ 点可弹窗另存）",
+                    action: onSavePNG
+                )
+                toolbarPillButton(
+                    symbol: "doc.richtext",
+                    label: "PDF",
+                    active: false,
+                    help: "导出为 PDF 文件",
+                    action: onSavePDF
+                )
+
+                barDivider
+
+                toolbarIconButton(symbol: "xmark", active: false, tint: Color.primary.opacity(0.85), help: "取消（Esc）", action: onCancel)
+
+                Button(action: onConfirmCopy) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text("复制")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(red: 0.14, green: 0.68, blue: 0.34))
+                    .clipShape(Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("复制截图到剪贴板（Enter）")
+            }
+
+            // Sub-options bar when an annotation tool is active
+            if state.activeTool != .none {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(height: 0.75)
+
+                HStack(spacing: 10) {
+                    // Stroke/brush thickness
+                    HStack(spacing: 5) {
+                        ForEach(0..<3, id: \.self) { tier in
+                            let dotSize: CGFloat = tier == 0 ? 6 : (tier == 1 ? 9.5 : 13)
+                            let selected = (state.strokeTier == tier)
+                            Button {
+                                state.strokeTier = tier
+                                onStyleChanged()
+                            } label: {
+                                Circle()
+                                    .fill(Color.primary.opacity(selected ? 0.92 : 0.45))
+                                    .frame(width: dotSize, height: dotSize)
+                                    .frame(width: 22, height: 22)
+                                    .background(selected ? Color.primary.opacity(0.16) : Color.clear)
+                                    .clipShape(Circle())
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(tier == 0 ? "细" : (tier == 1 ? "中" : "粗"))
+                        }
+                    }
+
+                    if state.activeTool == .mosaic {
+                        barDivider
+                        HStack(spacing: 4) {
+                            ForEach(MosaicDrawShape.allCases, id: \.self) { shape in
+                                let selected = (state.mosaicShape == shape)
+                                Button {
+                                    state.mosaicShape = shape
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: shape == .rectangle ? "rectangle.dashed" : "scribble.variable")
+                                            .font(.system(size: 10.5))
+                                        Text(shape.rawValue)
+                                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                    }
+                                    .foregroundStyle(selected ? .primary : .secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.primary.opacity(selected ? 0.20 : 0.06))
+                                    .clipShape(Capsule())
+                                    .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help(shape == .rectangle ? "拉框直接打马赛克（精准）" : "画笔自由涂抹")
+                            }
+                        }
+
+                        barDivider
+                        HStack(spacing: 4) {
+                            ForEach(MosaicBrushStyle.allCases, id: \.self) { style in
+                                let selected = (state.mosaicStyle == style)
+                                Button {
+                                    state.mosaicStyle = style
+                                } label: {
+                                    Text(style.rawValue)
+                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? .primary : .secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.primary.opacity(selected ? 0.20 : 0.06))
+                                        .clipShape(Capsule())
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if state.activeTool.supportsColor {
+                        barDivider
+                        HStack(spacing: 6) {
+                            ForEach(AnnotationColorPreset.all) { preset in
+                                let selected = (state.selectedColorID == preset.id)
+                                Button {
+                                    state.selectedColorID = preset.id
+                                    onStyleChanged()
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(preset.swiftUIColor)
+                                            .frame(width: 15, height: 15)
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.7)
+                                            )
+                                        if selected {
+                                            Circle()
+                                                .strokeBorder(Color.primary, lineWidth: 1.8)
+                                                .frame(width: 21, height: 21)
+                                        }
+                                    }
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(state.activeTool.tooltip)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+
+        if usesNativeGlassContainer {
+            content
+                .background(Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.45),
+                                    Color.white.opacity(0.10),
+                                    Color.white.opacity(0.24)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+                        .allowsHitTesting(false)
+                )
+        } else {
+            content
+                .background(LegacyVisualEffectBackground(material: .popover))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+    }
+
+    private var barDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.16))
+            .frame(width: 0.75, height: 18)
+            .padding(.horizontal, 2)
+    }
+
+    private func toolbarIconButton(
+        symbol: String,
+        active: Bool,
+        tint: Color?,
+        help: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : (tint ?? Color.primary))
+                .frame(width: 28, height: 26)
+                .background(active ? Color.primary.opacity(0.20) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(active ? Color.primary.opacity(0.32) : Color.clear, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
+    }
+
+    private func toolbarPillButton(
+        symbol: String,
+        label: String,
+        active: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 4.5)
+            .background(Color.primary.opacity(active ? 0.20 : 0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
+// MARK: - Interactive Fullscreen Selection + Magnifier + Vector Annotation Canvas
+
+@MainActor
+final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
+    private enum InteractionMode {
+        case idle
+        case creatingSelection(anchor: NSPoint)
+        case movingSelection(offset: NSPoint)
+        case resizingSelection(handle: ResizeHandle, originalRect: NSRect, anchor: NSPoint)
+        case drawingAnnotation
+        case movingAnnotation(index: Int, lastPoint: NSPoint, originalSnapshot: [StrokeAnnotation], didMove: Bool)
+    }
+
+    private enum ResizeHandle: CaseIterable {
+        case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
+    }
+
+    let snapshot: CapturedScreenSnapshot
+    let toolbarState: ScreenshotToolbarState
+    let entryMode: ScreenshotEntryMode
+
+    var onSelectionFinalized: ((NSRect) -> Void)?
+    var onSelectionChanged: ((NSRect?) -> Void)?
+    var onAnnotationsChanged: ((Bool, Bool) -> Void)?
+    var onQuickCompleteSelection: ((NSRect) -> Void)?
+    var onCopyColor: ((String) -> Void)?
+    var onDoubleClickCopy: (() -> Void)?
+    var onCancel: (() -> Void)?
+
+    private(set) var selectionRect: NSRect?
+    private var hoveredWindowRect: NSRect?
+    private var hoveredWindowOwner: String?
+    private var mouseLocationInView: NSPoint = .zero
+    private var interaction: InteractionMode = .idle
+
+    private var annotations: [StrokeAnnotation] = []
+    private var undoHistory: [[StrokeAnnotation]] = []
+    private var redoHistory: [[StrokeAnnotation]] = []
+    private var activeStroke: StrokeAnnotation?
+    private var nextStepNumber: Int = 1
+    private var hoveredAnnotationIndex: Int?
+    private var selectedAnnotationIndex: Int?
+
+    private var activeTextField: NSTextField?
+    private var activeTextOrigin: NSPoint = .zero
+    private var editingTextIndex: Int?
+    private var editingOriginalAnnotation: StrokeAnnotation?
+
+    var hasActiveTextEditor: Bool {
+        activeTextField != nil
+    }
+
+    private var bitmapRep: NSBitmapImageRep?
+    private var mosaicCache: [Int: CGImage] = [:]
+    private var blurCache: [Int: CGImage] = [:]
+
+    private func filteredMosaicImage(style: MosaicBrushStyle, tier: Int) -> CGImage? {
+        let clampedTier = max(0, min(2, tier))
+        switch style {
+        case .pixelate:
+            if let cached = mosaicCache[clampedTier] { return cached }
+            let scaleFactor: CGFloat = clampedTier == 0 ? 9 : (clampedTier == 2 ? 24 : 15)
+            if let img = ScreenCaptureService.shared.makeMosaicImage(from: snapshot.cgImage, blockScale: scaleFactor * snapshot.backingScale) {
+                mosaicCache[clampedTier] = img
+                return img
+            }
+            return nil
+        case .blur:
+            if let cached = blurCache[clampedTier] { return cached }
+            let radius: CGFloat = clampedTier == 0 ? 8 : (clampedTier == 2 ? 24 : 15)
+            if let img = ScreenCaptureService.shared.makeBlurredImage(from: snapshot.cgImage, radius: radius * snapshot.backingScale) {
+                blurCache[clampedTier] = img
+                return img
+            }
+            return nil
+        }
+    }
+
+    init(snapshot: CapturedScreenSnapshot, toolbarState: ScreenshotToolbarState, entryMode: ScreenshotEntryMode) {
+        self.snapshot = snapshot
+        self.toolbarState = toolbarState
+        self.entryMode = entryMode
+        super.init(frame: NSRect(origin: .zero, size: snapshot.screen.frame.size))
+        self.bitmapRep = NSBitmapImageRep(cgImage: snapshot.cgImage)
+
+        let tracking = NSTrackingArea(
+            rect: .zero,
+            options: [.activeAlways, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(tracking)
+        let initialMouse = currentLocalMousePoint()
+        self.mouseLocationInView = initialMouse
+        updateHoverWindow(at: initialMouse)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    func currentLocalMousePoint() -> NSPoint {
+        let global = NSEvent.mouseLocation
+        let origin = snapshot.screen.frame.origin
+        return NSPoint(x: global.x - origin.x, y: global.y - origin.y)
+    }
+
+    func selectFullScreen() {
+        commitActiveTextFieldIfNeeded()
+        selectionRect = bounds
+        hoveredWindowRect = nil
+        onSelectionChanged?(bounds)
+        onSelectionFinalized?(bounds)
+        needsDisplay = true
+    }
+
+    func selectRect(_ rect: NSRect) {
+        commitActiveTextFieldIfNeeded()
+        let clamped = rect.intersection(bounds)
+        guard clamped.width >= 10, clamped.height >= 10 else { return }
+        selectionRect = clamped
+        hoveredWindowRect = nil
+        onSelectionChanged?(clamped)
+        onSelectionFinalized?(clamped)
+        needsDisplay = true
+    }
+
+    private func pushUndoSnapshot(_ snapshot: [StrokeAnnotation]) {
+        undoHistory.append(snapshot)
+        if undoHistory.count > 60 {
+            undoHistory.removeFirst()
+        }
+        redoHistory.removeAll()
+        notifyUndoState()
+    }
+
+    func undo() {
+        commitActiveTextFieldIfNeeded()
+        guard let previous = undoHistory.popLast() else { return }
+        redoHistory.append(annotations)
+        annotations = previous
+        selectedAnnotationIndex = nil
+        hoveredAnnotationIndex = nil
+        recomputeNextStepNumber()
+        notifyUndoState()
+        needsDisplay = true
+    }
+
+    func redo() {
+        commitActiveTextFieldIfNeeded()
+        guard let next = redoHistory.popLast() else { return }
+        undoHistory.append(annotations)
+        annotations = next
+        selectedAnnotationIndex = nil
+        hoveredAnnotationIndex = nil
+        recomputeNextStepNumber()
+        notifyUndoState()
+        needsDisplay = true
+    }
+
+    func deleteSelectedAnnotation() -> Bool {
+        guard !hasActiveTextEditor,
+              let idx = selectedAnnotationIndex,
+              idx >= 0, idx < annotations.count else {
+            return false
+        }
+        pushUndoSnapshot(annotations)
+        annotations.remove(at: idx)
+        selectedAnnotationIndex = nil
+        hoveredAnnotationIndex = nil
+        recomputeNextStepNumber()
+        needsDisplay = true
+        return true
+    }
+
+    func commitActiveTextFieldIfNeeded() {
+        guard let tf = activeTextField else { return }
+        let raw = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let color = tf.textColor ?? toolbarState.activeNSColor
+        let fontSize = tf.font?.pointSize ?? toolbarState.fontSize
+        tf.removeFromSuperview()
+        activeTextField = nil
+
+        if let editIdx = editingTextIndex, let orig = editingOriginalAnnotation {
+            editingTextIndex = nil
+            editingOriginalAnnotation = nil
+            let priorList = annotations
+            if !raw.isEmpty {
+                var updated = orig
+                updated.text = raw
+                updated.color = color
+                updated.lineWidth = fontSize
+                updated.startPoint = activeTextOrigin
+                updated.endPoint = activeTextOrigin
+                if editIdx >= 0 && editIdx < annotations.count {
+                    annotations[editIdx] = updated
+                    selectedAnnotationIndex = editIdx
+                } else {
+                    annotations.append(updated)
+                    selectedAnnotationIndex = annotations.count - 1
+                }
+                pushUndoSnapshot(priorList)
+            } else if editIdx >= 0 && editIdx < annotations.count {
+                annotations.remove(at: editIdx)
+                selectedAnnotationIndex = nil
+                pushUndoSnapshot(priorList)
+            }
+        } else if !raw.isEmpty {
+            let priorList = annotations
+            let stroke = StrokeAnnotation(
+                tool: .text,
+                color: color,
+                lineWidth: fontSize,
+                startPoint: activeTextOrigin,
+                endPoint: activeTextOrigin,
+                points: [],
+                text: raw
+            )
+            annotations.append(stroke)
+            selectedAnnotationIndex = annotations.count - 1
+            pushUndoSnapshot(priorList)
+        }
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+    }
+
+    func copyHoveredPixelColor(asHex: Bool) -> Bool {
+        guard let color = sampleColor(at: mouseLocationInView) else { return false }
+        let r = Int((color.redComponent * 255).rounded())
+        let g = Int((color.greenComponent * 255).rounded())
+        let b = Int((color.blueComponent * 255).rounded())
+        let str = asHex
+            ? String(format: "#%02X%02X%02X", r, g, b)
+            : "rgb(\(r), \(g), \(b))"
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(str, forType: .string)
+        onCopyColor?(str)
+        return true
+    }
+
+    // MARK: - Rendering Export
+
+    func renderCroppedImage(applyRoundedShadow: Bool) -> (cgImage: CGImage, pointSize: NSSize)? {
+        commitActiveTextFieldIfNeeded()
+        guard let sel = selectionRect?.standardized, sel.width >= 2, sel.height >= 2 else { return nil }
+
+        let scale = snapshot.backingScale
+        let pxW = max(2, Int((sel.width * scale).rounded()))
+        let pxH = max(2, Int((sel.height * scale).rounded()))
+
+        // Crop base image in CGImage top-left pixel coordinates
+        let cropX = max(0, min(CGFloat(snapshot.cgImage.width - 1), (sel.minX * scale).rounded()))
+        let cropY = max(0, min(CGFloat(snapshot.cgImage.height - 1), ((bounds.height - sel.maxY) * scale).rounded()))
+        let cropW = min(CGFloat(snapshot.cgImage.width) - cropX, CGFloat(pxW))
+        let cropH = min(CGFloat(snapshot.cgImage.height) - cropY, CGFloat(pxH))
+        guard let croppedBase = snapshot.cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
+            return nil
+        }
+
+        let cs = snapshot.cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(
+            data: nil,
+            width: Int(cropW),
+            height: Int(cropH),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (croppedBase, sel.size)
+        }
+
+        ctx.interpolationQuality = .high
+        ctx.draw(croppedBase, in: CGRect(x: 0, y: 0, width: cropW, height: cropH))
+
+        // Replay vector annotations in crisp Retina scale, shifted to selection origin
+        if !annotations.isEmpty {
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+
+            ctx.saveGState()
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -sel.minX, y: -sel.minY)
+            for item in annotations {
+                drawAnnotation(item, in: ctx)
+            }
+            ctx.restoreGState()
+
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        guard let finalBase = ctx.makeImage() else {
+            return (croppedBase, sel.size)
+        }
+
+        if applyRoundedShadow, let shadowed = ScreenCaptureService.shared.applyRoundedShadow(to: finalBase, scale: scale) {
+            return (shadowed, NSSize(width: CGFloat(shadowed.width) / scale, height: CGFloat(shadowed.height) / scale))
+        }
+        return (finalBase, sel.size)
+    }
+
+    // MARK: - Mouse Events
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        mouseLocationInView = p
+        if selectionRect == nil {
+            updateHoverWindow(at: p)
+            hoveredAnnotationIndex = nil
+            NSCursor.crosshair.set()
+        } else {
+            hoveredAnnotationIndex = hitTestDraggableAnnotation(at: p)
+            updateCursor(at: p)
+        }
+        needsDisplay = true
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onCancel?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        mouseLocationInView = p
+
+        // Commit any active inline text field first
+        if activeTextField != nil {
+            commitActiveTextFieldIfNeeded()
+            return
+        }
+
+        // If no selection yet, start dragging a new selection (or clicking hovered window on mouseUp!)
+        guard let sel = selectionRect else {
+            interaction = .creatingSelection(anchor: p)
+            needsDisplay = true
+            return
+        }
+
+        // Check resize handles first (even if a tool is active if grabbing handle outside)
+        if let handle = hitTestHandle(at: p, for: sel) {
+            selectedAnnotationIndex = nil
+            interaction = .resizingSelection(handle: handle, originalRect: sel, anchor: p)
+            return
+        }
+
+        // Hit-test existing annotations (text is always draggable in T/arrow mode; all annotations draggable in arrow mode!)
+        if sel.contains(p), let hitIdx = hitTestDraggableAnnotation(at: p) {
+            selectedAnnotationIndex = hitIdx
+            if event.clickCount == 2 && annotations[hitIdx].tool == .text {
+                beginReeditingTextAnnotation(at: hitIdx)
+                return
+            }
+            interaction = .movingAnnotation(
+                index: hitIdx,
+                lastPoint: p,
+                originalSnapshot: annotations,
+                didMove: false
+            )
+            NSCursor.closedHand.set()
+            needsDisplay = true
+            return
+        }
+
+        selectedAnnotationIndex = nil
+
+        // Double click empty area inside selection when no drawing tool active -> instant copy!
+        if event.clickCount == 2 && toolbarState.activeTool == .none && sel.contains(p) {
+            onDoubleClickCopy?()
+            return
+        }
+
+        // If a drawing tool is active and click is inside selection -> draw annotation!
+        if toolbarState.activeTool != .none && sel.contains(p) {
+            let tool = toolbarState.activeTool
+            if tool == .text {
+                beginInlineTextInput(at: p)
+                return
+            }
+            if tool == .step {
+                let prior = annotations
+                let stroke = StrokeAnnotation(
+                    tool: .step,
+                    color: toolbarState.activeNSColor,
+                    lineWidth: toolbarState.strokeWidth,
+                    startPoint: p,
+                    endPoint: p,
+                    points: [],
+                    stepNumber: nextStepNumber
+                )
+                annotations.append(stroke)
+                selectedAnnotationIndex = annotations.count - 1
+                nextStepNumber += 1
+                pushUndoSnapshot(prior)
+                needsDisplay = true
+                return
+            }
+            let width: CGFloat = (tool == .mosaic || tool == .highlight) ? toolbarState.brushWidth : toolbarState.strokeWidth
+            activeStroke = StrokeAnnotation(
+                tool: tool,
+                color: toolbarState.activeNSColor,
+                lineWidth: width,
+                startPoint: p,
+                endPoint: p,
+                points: [p],
+                mosaicStyle: toolbarState.mosaicStyle,
+                mosaicShape: toolbarState.mosaicShape,
+                mosaicTier: toolbarState.strokeTier
+            )
+            interaction = .drawingAnnotation
+            needsDisplay = true
+            return
+        }
+
+        // Move selection if clicking empty area inside while tool == .none
+        if sel.contains(p) && toolbarState.activeTool == .none {
+            interaction = .movingSelection(offset: NSPoint(x: p.x - sel.origin.x, y: p.y - sel.origin.y))
+            return
+        }
+
+        // Clicking outside selection when no annotations yet lets user redraw selection
+        if annotations.isEmpty {
+            selectionRect = nil
+            onSelectionChanged?(nil)
+            interaction = .creatingSelection(anchor: p)
+            needsDisplay = true
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let p = clampPointToBounds(convert(event.locationInWindow, from: nil))
+        mouseLocationInView = p
+
+        switch interaction {
+        case .idle:
+            break
+        case .creatingSelection(let anchor):
+            let rect = NSRect(
+                x: min(anchor.x, p.x),
+                y: min(anchor.y, p.y),
+                width: abs(p.x - anchor.x),
+                height: abs(p.y - anchor.y)
+            )
+            if rect.width >= 4 || rect.height >= 4 {
+                selectionRect = rect
+                hoveredWindowRect = nil
+                onSelectionChanged?(rect)
+            }
+        case .movingSelection(let offset):
+            guard var sel = selectionRect else { break }
+            var newX = p.x - offset.x
+            var newY = p.y - offset.y
+            newX = max(0, min(bounds.width - sel.width, newX))
+            newY = max(0, min(bounds.height - sel.height, newY))
+            sel.origin = NSPoint(x: newX.rounded(), y: newY.rounded())
+            selectionRect = sel
+            onSelectionChanged?(sel)
+        case .resizingSelection(let handle, let orig, _):
+            let resized = computeResizedRect(original: orig, handle: handle, to: p)
+            selectionRect = resized
+            onSelectionChanged?(resized)
+        case .drawingAnnotation:
+            if var stroke = activeStroke {
+                stroke.endPoint = p
+                let isFreehand = (stroke.tool == .pen || stroke.tool == .highlight || (stroke.tool == .mosaic && stroke.mosaicShape == .brush))
+                if isFreehand {
+                    if let last = stroke.points.last, hypot(last.x - p.x, last.y - p.y) >= 2.0 {
+                        stroke.points.append(p)
+                    }
+                }
+                activeStroke = stroke
+            }
+        case .movingAnnotation(let idx, let lastPt, let origSnapshot, _):
+            guard idx >= 0 && idx < annotations.count else { break }
+            let dx = p.x - lastPt.x
+            let dy = p.y - lastPt.y
+            if abs(dx) >= 0.5 || abs(dy) >= 0.5 {
+                annotations[idx].startPoint.x += dx
+                annotations[idx].startPoint.y += dy
+                annotations[idx].endPoint.x += dx
+                annotations[idx].endPoint.y += dy
+                for i in 0..<annotations[idx].points.count {
+                    annotations[idx].points[i].x += dx
+                    annotations[idx].points[i].y += dy
+                }
+                interaction = .movingAnnotation(index: idx, lastPoint: p, originalSnapshot: origSnapshot, didMove: true)
+            }
+        }
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let p = clampPointToBounds(convert(event.locationInWindow, from: nil))
+        mouseLocationInView = p
+
+        switch interaction {
+        case .creatingSelection(let anchor):
+            let dist = hypot(p.x - anchor.x, p.y - anchor.y)
+            if dist < 6, let winRect = hoveredWindowRect {
+                selectionRect = winRect
+                hoveredWindowRect = nil
+                finalizeOrQuickAction(winRect)
+            } else if let sel = selectionRect, sel.width >= 10, sel.height >= 10 {
+                finalizeOrQuickAction(sel)
+            } else {
+                selectionRect = nil
+                onSelectionChanged?(nil)
+            }
+        case .movingSelection, .resizingSelection:
+            if let sel = selectionRect {
+                onSelectionFinalized?(sel)
+            }
+        case .drawingAnnotation:
+            if let stroke = activeStroke {
+                let isFreehand = (stroke.tool == .pen || stroke.tool == .highlight || (stroke.tool == .mosaic && stroke.mosaicShape == .brush))
+                let isMeaningful: Bool
+                if isFreehand {
+                    isMeaningful = stroke.points.count >= 2
+                } else if stroke.tool == .mosaic && stroke.mosaicShape == .rectangle {
+                    isMeaningful = abs(stroke.endPoint.x - stroke.startPoint.x) >= 4 && abs(stroke.endPoint.y - stroke.startPoint.y) >= 4
+                } else {
+                    isMeaningful = hypot(stroke.endPoint.x - stroke.startPoint.x, stroke.endPoint.y - stroke.startPoint.y) >= 4
+                }
+                if isMeaningful {
+                    let prior = annotations
+                    annotations.append(stroke)
+                    selectedAnnotationIndex = annotations.count - 1
+                    pushUndoSnapshot(prior)
+                }
+                activeStroke = nil
+            }
+        case .movingAnnotation(_, _, let origSnapshot, let didMove):
+            if didMove {
+                pushUndoSnapshot(origSnapshot)
+            }
+            updateCursor(at: p)
+        case .idle:
+            break
+        }
+
+        interaction = .idle
+        needsDisplay = true
+    }
+
+    private func finalizeOrQuickAction(_ rect: NSRect) {
+        let globalRect = NSRect(
+            x: snapshot.screen.frame.origin.x + rect.origin.x,
+            y: snapshot.screen.frame.origin.y + rect.origin.y,
+            width: rect.width,
+            height: rect.height
+        )
+        AppSettings.shared.lastScreenshotRect = globalRect
+
+        if entryMode != .full {
+            onQuickCompleteSelection?(rect)
+        } else {
+            onSelectionFinalized?(rect)
+        }
+    }
+
+    // MARK: - Inline Text Input
+
+    private func beginInlineTextInput(at point: NSPoint, initialText: String = "", color: NSColor? = nil, fontSize: CGFloat? = nil) {
+        commitActiveTextFieldIfNeeded()
+        activeTextOrigin = point
+
+        let effectiveFontSize = fontSize ?? toolbarState.fontSize
+        let effectiveColor = color ?? toolbarState.activeNSColor
+        let boxWidth: CGFloat = min(360, max(180, (selectionRect?.maxX ?? bounds.width) - point.x - 8))
+        let boxHeight: CGFloat = max(effectiveFontSize + 18, 36)
+        let originY = max(4, min(bounds.height - boxHeight - 4, point.y - boxHeight * 0.5))
+        let originX = max(4, min(bounds.width - boxWidth - 4, point.x - 4))
+
+        let tf = NSTextField(frame: NSRect(x: originX, y: originY, width: boxWidth, height: boxHeight))
+        tf.font = NSFont.systemFont(ofSize: effectiveFontSize, weight: .semibold)
+        tf.textColor = effectiveColor
+        tf.stringValue = initialText
+        tf.backgroundColor = NSColor.black.withAlphaComponent(0.45)
+        tf.drawsBackground = true
+        tf.isEditable = true
+        tf.isSelectable = true
+        tf.isBordered = false
+        tf.focusRingType = .none
+        tf.usesSingleLineMode = false
+        tf.lineBreakMode = .byWordWrapping
+        tf.cell?.wraps = true
+        tf.cell?.isScrollable = false
+        tf.wantsLayer = true
+        tf.layer?.cornerRadius = 6
+        tf.layer?.borderWidth = 1.2
+        tf.layer?.borderColor = NSColor(srgbRed: 0.25, green: 0.68, blue: 1.0, alpha: 0.95).cgColor
+        tf.placeholderString = "输入文字（回车确认 · ⇧回车换行）"
+        tf.delegate = self
+        addSubview(tf)
+        activeTextField = tf
+        resizeActiveTextFieldToFit()
+        window?.makeKey()
+        window?.makeFirstResponder(tf)
+    }
+
+    private func beginReeditingTextAnnotation(at index: Int) {
+        guard index >= 0 && index < annotations.count else { return }
+        let existing = annotations[index]
+        guard existing.tool == .text else { return }
+        editingTextIndex = index
+        editingOriginalAnnotation = existing
+        beginInlineTextInput(
+            at: existing.startPoint,
+            initialText: existing.text,
+            color: existing.color,
+            fontSize: existing.lineWidth
+        )
+        needsDisplay = true
+    }
+
+    func refreshActiveTextEditorStyle() {
+        if let tf = activeTextField {
+            tf.textColor = toolbarState.activeNSColor
+            tf.font = NSFont.systemFont(ofSize: toolbarState.fontSize, weight: .semibold)
+            resizeActiveTextFieldToFit()
+            return
+        }
+        if let idx = selectedAnnotationIndex, idx >= 0, idx < annotations.count, annotations[idx].tool == .text {
+            let prior = annotations
+            annotations[idx].color = toolbarState.activeNSColor
+            annotations[idx].lineWidth = toolbarState.fontSize
+            pushUndoSnapshot(prior)
+            needsDisplay = true
+        }
+    }
+
+    private func resizeActiveTextFieldToFit() {
+        guard let tf = activeTextField else { return }
+        let currentWidth = tf.frame.width
+        let cellSize = tf.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: currentWidth, height: 600)) ?? tf.frame.size
+        let newH = max(toolbarState.fontSize + 18, min(280, ceil(cellSize.height) + 10))
+        if abs(newH - tf.frame.height) > 2 {
+            let topY = tf.frame.maxY
+            tf.frame = NSRect(x: tf.frame.origin.x, y: max(4, topY - newH), width: currentWidth, height: newH)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        resizeActiveTextFieldToFit()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if textView.hasMarkedText() {
+                return false
+            }
+            let mods = NSApp.currentEvent?.modifierFlags.intersection([.shift, .option]) ?? []
+            if !mods.isEmpty {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                resizeActiveTextFieldToFit()
+                return true
+            }
+            commitActiveTextFieldIfNeeded()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            if textView.hasMarkedText() {
+                return false
+            }
+            activeTextField?.removeFromSuperview()
+            activeTextField = nil
+            editingTextIndex = nil
+            editingOriginalAnnotation = nil
+            window?.makeFirstResponder(self)
+            needsDisplay = true
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Drawing
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        // 1. Frozen full-screen Retina screenshot (1:1 exact CGImage draw, zero subpixel drift)
+        ctx.saveGState()
+        ctx.interpolationQuality = .none
+        ctx.draw(snapshot.cgImage, in: bounds)
+        ctx.restoreGState()
+
+        // 2. Dim mask outside active selection / hovered window
+        let cutoutRect = selectionRect ?? hoveredWindowRect
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.38).cgColor)
+        if let cutout = cutoutRect {
+            let path = CGMutablePath()
+            path.addRect(bounds)
+            path.addRect(cutout)
+            ctx.addPath(path)
+            ctx.fillPath(using: .evenOdd)
+        } else {
+            ctx.fill(bounds)
+        }
+        ctx.restoreGState()
+
+        // 3. Draw committed + live annotations clipped inside selectionRect
+        if let sel = selectionRect {
+            ctx.saveGState()
+            ctx.clip(to: sel)
+            for (idx, item) in annotations.enumerated() {
+                // Hide original text temporarily while re-editing it in-place
+                if editingTextIndex == idx { continue }
+                drawAnnotation(item, in: ctx, isLivePreview: false)
+            }
+            if let live = activeStroke {
+                drawAnnotation(live, in: ctx, isLivePreview: true)
+            }
+            // Subtle dashed outline around hovered or selected draggable annotation (UI-only, never exported!)
+            let highlightIdx = selectedAnnotationIndex ?? hoveredAnnotationIndex
+            if let hIdx = highlightIdx, hIdx >= 0, hIdx < annotations.count, editingTextIndex != hIdx {
+                let box = annotationBounds(for: annotations[hIdx]).insetBy(dx: -4, dy: -4)
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor(srgbRed: 0.25, green: 0.72, blue: 1.0, alpha: 0.92).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.stroke(box)
+                ctx.restoreGState()
+            }
+            ctx.restoreGState()
+        }
+
+        // 4. Draw crisp selection border, resize handles & size badge
+        if let cutout = cutoutRect {
+            let isConfirmed = (selectionRect != nil)
+            let accent = isConfirmed
+                ? NSColor(srgbRed: 0.20, green: 0.62, blue: 1.0, alpha: 0.96)
+                : NSColor(srgbRed: 0.26, green: 0.72, blue: 1.0, alpha: 0.85)
+
+            ctx.saveGState()
+            ctx.setStrokeColor(accent.cgColor)
+            ctx.setLineWidth(isConfirmed ? 1.5 : 2.0)
+            ctx.stroke(cutout.insetBy(dx: -0.75, dy: -0.75))
+            ctx.restoreGState()
+
+            if isConfirmed {
+                drawHandles(for: cutout, in: ctx, accent: accent)
+            }
+
+            drawDimensionBadge(for: cutout, isHoverWindow: !isConfirmed)
+        }
+
+        // 5. Magnifier loupe + color picker (visible before selection is finalized or while dragging selection)
+        let shouldShowLoupe: Bool = {
+            if selectionRect == nil { return true }
+            if case .creatingSelection = interaction { return true }
+            if case .resizingSelection = interaction { return true }
+            return false
+        }()
+        if shouldShowLoupe {
+            drawMagnifierLoupe(at: mouseLocationInView, in: ctx)
+        }
+    }
+
+    private func drawAnnotation(_ item: StrokeAnnotation, in ctx: CGContext, isLivePreview: Bool = false) {
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        switch item.tool {
+        case .none:
+            break
+        case .rectangle:
+            let r = NSRect(
+                x: min(item.startPoint.x, item.endPoint.x),
+                y: min(item.startPoint.y, item.endPoint.y),
+                width: abs(item.endPoint.x - item.startPoint.x),
+                height: abs(item.endPoint.y - item.startPoint.y)
+            )
+            ctx.setStrokeColor(item.color.cgColor)
+            ctx.setLineWidth(item.lineWidth)
+            let path = CGPath(roundedRect: r, cornerWidth: 3, cornerHeight: 3, transform: nil)
+            ctx.addPath(path)
+            ctx.strokePath()
+
+        case .ellipse:
+            let r = NSRect(
+                x: min(item.startPoint.x, item.endPoint.x),
+                y: min(item.startPoint.y, item.endPoint.y),
+                width: abs(item.endPoint.x - item.startPoint.x),
+                height: abs(item.endPoint.y - item.startPoint.y)
+            )
+            ctx.setStrokeColor(item.color.cgColor)
+            ctx.setLineWidth(item.lineWidth)
+            ctx.strokeEllipse(in: r)
+
+        case .line:
+            ctx.setStrokeColor(item.color.cgColor)
+            ctx.setLineWidth(item.lineWidth)
+            ctx.move(to: item.startPoint)
+            ctx.addLine(to: item.endPoint)
+            ctx.strokePath()
+
+        case .arrow:
+            drawArrow(from: item.startPoint, to: item.endPoint, color: item.color, width: item.lineWidth, in: ctx)
+
+        case .pen:
+            guard item.points.count >= 2 else { break }
+            ctx.setStrokeColor(item.color.cgColor)
+            ctx.setLineWidth(item.lineWidth)
+            ctx.beginPath()
+            ctx.move(to: item.points[0])
+            for i in 1..<item.points.count {
+                let prev = item.points[i - 1]
+                let curr = item.points[i]
+                let mid = NSPoint(x: (prev.x + curr.x) * 0.5, y: (prev.y + curr.y) * 0.5)
+                ctx.addQuadCurve(to: mid, control: prev)
+            }
+            if let last = item.points.last {
+                ctx.addLine(to: last)
+            }
+            ctx.strokePath()
+
+        case .highlight:
+            guard item.points.count >= 2 else { break }
+            ctx.setStrokeColor(item.color.withAlphaComponent(0.38).cgColor)
+            ctx.setLineWidth(item.lineWidth)
+            ctx.beginPath()
+            ctx.move(to: item.points[0])
+            for pt in item.points.dropFirst() {
+                ctx.addLine(to: pt)
+            }
+            ctx.strokePath()
+
+        case .mosaic:
+            guard let filteredCG = filteredMosaicImage(style: item.mosaicStyle, tier: item.mosaicTier) else { break }
+            if item.mosaicShape == .rectangle {
+                let rect = NSRect(
+                    x: min(item.startPoint.x, item.endPoint.x),
+                    y: min(item.startPoint.y, item.endPoint.y),
+                    width: abs(item.endPoint.x - item.startPoint.x),
+                    height: abs(item.endPoint.y - item.startPoint.y)
+                )
+                guard rect.width >= 2, rect.height >= 2 else { break }
+                ctx.saveGState()
+                ctx.clip(to: rect)
+                ctx.draw(filteredCG, in: bounds)
+                ctx.restoreGState()
+
+                if isLivePreview {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+                    ctx.setLineWidth(1.25)
+                    ctx.setLineDash(phase: 0, lengths: [4, 3])
+                    ctx.stroke(rect)
+                    ctx.restoreGState()
+                }
+            } else {
+                guard item.points.count >= 2 else { break }
+                let strokePath = CGMutablePath()
+                strokePath.move(to: item.points[0])
+                for pt in item.points.dropFirst() {
+                    strokePath.addLine(to: pt)
+                }
+                let maskPath = strokePath.copy(
+                    strokingWithWidth: item.lineWidth,
+                    lineCap: .round,
+                    lineJoin: .round,
+                    miterLimit: 4
+                )
+                ctx.addPath(maskPath)
+                ctx.clip()
+                ctx.draw(filteredCG, in: bounds)
+            }
+
+        case .text:
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 3
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: item.lineWidth, weight: .semibold),
+                .foregroundColor: item.color,
+                .strokeColor: NSColor.black.withAlphaComponent(0.45),
+                .strokeWidth: -1.5,
+                .paragraphStyle: paragraph
+            ]
+            let attrStr = NSAttributedString(string: item.text, attributes: attrs)
+            let drawBounds = attrStr.boundingRect(
+                with: NSSize(width: 480, height: 1000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+            let drawRect = NSRect(
+                x: item.startPoint.x,
+                y: item.startPoint.y - drawBounds.height + item.lineWidth * 0.65,
+                width: ceil(drawBounds.width) + 4,
+                height: ceil(drawBounds.height) + 4
+            )
+            attrStr.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+
+        case .step:
+            let radius: CGFloat = max(12, item.lineWidth * 3.4)
+            let circleRect = NSRect(
+                x: item.startPoint.x - radius,
+                y: item.startPoint.y - radius,
+                width: radius * 2,
+                height: radius * 2
+            )
+            ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 4, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+            ctx.setFillColor(item.color.cgColor)
+            ctx.fillEllipse(in: circleRect)
+            ctx.setShadow(offset: .zero, blur: 0, color: nil)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+            ctx.setLineWidth(1.6)
+            ctx.strokeEllipse(in: circleRect)
+
+            let numStr = "\(item.stepNumber)"
+            let numColor: NSColor = (item.color.brightnessComponent > 0.85) ? .black : .white
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: radius * 1.1, weight: .bold),
+                .foregroundColor: numColor
+            ]
+            let size = numStr.size(withAttributes: attrs)
+            numStr.draw(
+                at: NSPoint(x: item.startPoint.x - size.width * 0.5, y: item.startPoint.y - size.height * 0.5),
+                withAttributes: attrs
+            )
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawArrow(from start: NSPoint, to end: NSPoint, color: NSColor, width: CGFloat, in ctx: CGContext) {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let len = hypot(dx, dy)
+        guard len >= 4 else { return }
+
+        let angle = atan2(dy, dx)
+        let headLen = min(len * 0.48, max(14, width * 4.4))
+        let headHalfW = headLen * 0.48
+        let neckHalfW = max(1.6, width * 0.55)
+        let tailHalfW = max(0.9, width * 0.24)
+
+        let cosA = cos(angle)
+        let sinA = sin(angle)
+        let perpX = -sinA
+        let perpY = cosA
+
+        let neckBase = NSPoint(x: end.x - cosA * headLen * 0.78, y: end.y - sinA * headLen * 0.78)
+        let wingBase = NSPoint(x: end.x - cosA * headLen, y: end.y - sinA * headLen)
+
+        let path = CGMutablePath()
+        path.move(to: NSPoint(x: start.x + perpX * tailHalfW, y: start.y + perpY * tailHalfW))
+        path.addLine(to: NSPoint(x: neckBase.x + perpX * neckHalfW, y: neckBase.y + perpY * neckHalfW))
+        path.addLine(to: NSPoint(x: wingBase.x + perpX * headHalfW, y: wingBase.y + perpY * headHalfW))
+        path.addLine(to: end)
+        path.addLine(to: NSPoint(x: wingBase.x - perpX * headHalfW, y: wingBase.y - perpY * headHalfW))
+        path.addLine(to: NSPoint(x: neckBase.x - perpX * neckHalfW, y: neckBase.y - perpY * neckHalfW))
+        path.addLine(to: NSPoint(x: start.x - perpX * tailHalfW, y: start.y - perpY * tailHalfW))
+        path.closeSubpath()
+
+        ctx.setFillColor(color.cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+    }
+
+    private func drawHandles(for rect: NSRect, in ctx: CGContext, accent: NSColor) {
+        for handle in ResizeHandle.allCases {
+            let pt = handleCenter(handle, for: rect)
+            let hr = NSRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: hr)
+            ctx.setStrokeColor(accent.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: hr)
+        }
+    }
+
+    private func drawDimensionBadge(for rect: NSRect, isHoverWindow: Bool) {
+        let w = Int((rect.width * snapshot.backingScale).rounded())
+        let h = Int((rect.height * snapshot.backingScale).rounded())
+        let prefix: String
+        switch entryMode {
+        case .quickOCR: prefix = "OCR · "
+        case .quickTranslate: prefix = "识字直译 · "
+        case .directScroll: prefix = "框选滚动区 · "
+        case .full:
+            if isHoverWindow {
+                if let owner = hoveredWindowOwner, !owner.isEmpty {
+                    prefix = "单击截「\(owner)」· "
+                } else {
+                    prefix = "单击截窗口 · "
+                }
+            } else {
+                prefix = ""
+            }
+        }
+        let suffix = (entryMode == .full && isHoverWindow) ? "（拖动自定义区域）" : ""
+        let label = "\(prefix)\(w) × \(h)\(suffix)"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let textSize = label.size(withAttributes: attrs)
+        let padX: CGFloat = 9
+        let padY: CGFloat = 4
+        let badgeW = textSize.width + padX * 2
+        let badgeH = textSize.height + padY * 2
+
+        var bx = rect.minX
+        var by = rect.maxY + 8
+        if by + badgeH > bounds.height - 6 {
+            by = max(6, rect.maxY - badgeH - 8)
+        }
+        bx = max(6, min(bounds.width - badgeW - 6, bx))
+
+        let badgeRect = NSRect(x: bx, y: by, width: badgeW, height: badgeH)
+        let path = NSBezierPath(roundedRect: badgeRect, xRadius: 7, yRadius: 7)
+        NSColor.black.withAlphaComponent(0.72).setFill()
+        path.fill()
+        NSColor.white.withAlphaComponent(0.18).setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+
+        label.draw(at: NSPoint(x: bx + padX, y: by + padY), withAttributes: attrs)
+    }
+
+    private func drawMagnifierLoupe(at point: NSPoint, in ctx: CGContext) {
+        let loupeW: CGFloat = 136
+        let loupeH: CGFloat = 166
+        let gridSize: CGFloat = 110
+        let offset: CGFloat = 22
+
+        var lx = point.x + offset
+        var ly = point.y - loupeH - offset
+        if lx + loupeW > bounds.width - 10 {
+            lx = point.x - loupeW - offset
+        }
+        if ly < 10 {
+            ly = point.y + offset
+        }
+        lx = max(10, min(bounds.width - loupeW - 10, lx))
+        ly = max(10, min(bounds.height - loupeH - 10, ly))
+
+        let loupeRect = NSRect(x: lx, y: ly, width: loupeW, height: loupeH)
+        let bgPath = NSBezierPath(roundedRect: loupeRect, xRadius: 12, yRadius: 12)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 12, color: NSColor.black.withAlphaComponent(0.45).cgColor)
+        NSColor(srgbRed: 0.11, green: 0.11, blue: 0.13, alpha: 0.90).setFill()
+        bgPath.fill()
+        ctx.restoreGState()
+
+        NSColor.white.withAlphaComponent(0.24).setStroke()
+        bgPath.lineWidth = 0.9
+        bgPath.stroke()
+
+        // Pixel grid area (11x11 pixels around cursor)
+        let gridRect = NSRect(x: lx + (loupeW - gridSize) * 0.5, y: ly + loupeH - gridSize - 9, width: gridSize, height: gridSize)
+        let gridClip = CGPath(roundedRect: gridRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+
+        let scale = snapshot.backingScale
+        let pxCenterX = Int((point.x * scale).rounded())
+        let pxCenterY = Int(((bounds.height - point.y) * scale).rounded())
+        let sampleSpan = 11
+        let halfSpan = sampleSpan / 2
+        let cropRect = CGRect(
+            x: max(0, min(snapshot.cgImage.width - sampleSpan, pxCenterX - halfSpan)),
+            y: max(0, min(snapshot.cgImage.height - sampleSpan, pxCenterY - halfSpan)),
+            width: sampleSpan,
+            height: sampleSpan
+        )
+
+        ctx.saveGState()
+        ctx.addPath(gridClip)
+        ctx.clip()
+        if let zoomed = snapshot.cgImage.cropping(to: cropRect) {
+            ctx.interpolationQuality = .none
+            ctx.draw(zoomed, in: gridRect)
+        }
+        // Center pixel crosshair
+        let cell = gridSize / CGFloat(sampleSpan)
+        let centerRect = NSRect(
+            x: gridRect.minX + cell * CGFloat(halfSpan),
+            y: gridRect.minY + cell * CGFloat(halfSpan),
+            width: cell,
+            height: cell
+        )
+        ctx.setStrokeColor(NSColor(srgbRed: 0.25, green: 0.72, blue: 1.0, alpha: 0.95).cgColor)
+        ctx.setLineWidth(1.4)
+        ctx.stroke(centerRect)
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(gridClip)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.22).cgColor)
+        ctx.setLineWidth(0.8)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Pixel HEX + RGB info
+        let sampled = sampleColor(at: point) ?? .black
+        let r = Int((sampled.redComponent * 255).rounded())
+        let g = Int((sampled.greenComponent * 255).rounded())
+        let b = Int((sampled.blueComponent * 255).rounded())
+        let hexStr = String(format: "#%02X%02X%02X", r, g, b)
+
+        let swatchRect = NSRect(x: lx + 12, y: ly + 28, width: 12, height: 12)
+        sampled.setFill()
+        NSBezierPath(roundedRect: swatchRect, xRadius: 3, yRadius: 3).fill()
+        NSColor.white.withAlphaComponent(0.4).setStroke()
+        NSBezierPath(roundedRect: swatchRect, xRadius: 3, yRadius: 3).stroke()
+
+        let hexAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .bold),
+            .foregroundColor: NSColor.white
+        ]
+        hexStr.draw(at: NSPoint(x: lx + 29, y: ly + 27), withAttributes: hexAttrs)
+
+        let hintAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+        ]
+        "H 复制HEX · R 复制RGB".draw(at: NSPoint(x: lx + 12, y: ly + 9), withAttributes: hintAttrs)
+    }
+
+    // MARK: - Helpers
+
+    private func sampleColor(at point: NSPoint) -> NSColor? {
+        guard let rep = bitmapRep else { return nil }
+        let scale = snapshot.backingScale
+        let pxX = max(0, min(rep.pixelsWide - 1, Int((point.x * scale).rounded())))
+        let pxY = max(0, min(rep.pixelsHigh - 1, Int(((bounds.height - point.y) * scale).rounded())))
+        return rep.colorAt(x: pxX, y: pxY)?.usingColorSpace(.sRGB)
+    }
+
+    private func updateHoverWindow(at localPoint: NSPoint) {
+        let origin = snapshot.screen.frame.origin
+        let globalPoint = NSPoint(x: origin.x + localPoint.x, y: origin.y + localPoint.y)
+        if let hit = snapshot.windows.first(where: { $0.appKitFrame.contains(globalPoint) }) {
+            hoveredWindowRect = NSRect(
+                x: hit.appKitFrame.origin.x - origin.x,
+                y: hit.appKitFrame.origin.y - origin.y,
+                width: hit.appKitFrame.width,
+                height: hit.appKitFrame.height
+            )
+            hoveredWindowOwner = hit.ownerName
+        } else {
+            hoveredWindowRect = nil
+            hoveredWindowOwner = nil
+        }
+    }
+
+    private func handleCenter(_ handle: ResizeHandle, for rect: NSRect) -> NSPoint {
+        switch handle {
+        case .topLeft: return NSPoint(x: rect.minX, y: rect.maxY)
+        case .top: return NSPoint(x: rect.midX, y: rect.maxY)
+        case .topRight: return NSPoint(x: rect.maxX, y: rect.maxY)
+        case .right: return NSPoint(x: rect.maxX, y: rect.midY)
+        case .bottomRight: return NSPoint(x: rect.maxX, y: rect.minY)
+        case .bottom: return NSPoint(x: rect.midX, y: rect.minY)
+        case .bottomLeft: return NSPoint(x: rect.minX, y: rect.minY)
+        case .left: return NSPoint(x: rect.minX, y: rect.midY)
+        }
+    }
+
+    private func hitTestHandle(at point: NSPoint, for rect: NSRect) -> ResizeHandle? {
+        for handle in ResizeHandle.allCases {
+            let c = handleCenter(handle, for: rect)
+            if hypot(point.x - c.x, point.y - c.y) <= 9 {
+                return handle
+            }
+        }
+        return nil
+    }
+
+    private func computeResizedRect(original: NSRect, handle: ResizeHandle, to pt: NSPoint) -> NSRect {
+        var minX = original.minX
+        var maxX = original.maxX
+        var minY = original.minY
+        var maxY = original.maxY
+
+        switch handle {
+        case .topLeft: minX = pt.x; maxY = pt.y
+        case .top: maxY = pt.y
+        case .topRight: maxX = pt.x; maxY = pt.y
+        case .right: maxX = pt.x
+        case .bottomRight: maxX = pt.x; minY = pt.y
+        case .bottom: minY = pt.y
+        case .bottomLeft: minX = pt.x; minY = pt.y
+        case .left: minX = pt.x
+        }
+
+        let x1 = min(minX, maxX)
+        let x2 = max(minX, maxX)
+        let y1 = min(minY, maxY)
+        let y2 = max(minY, maxY)
+        return NSRect(x: x1, y: y1, width: max(12, x2 - x1), height: max(12, y2 - y1))
+    }
+
+    private func updateCursor(at point: NSPoint) {
+        if let sel = selectionRect {
+            if hitTestHandle(at: point, for: sel) != nil {
+                NSCursor.crosshair.set()
+                return
+            }
+            if sel.contains(point) {
+                if hitTestDraggableAnnotation(at: point) != nil {
+                    NSCursor.openHand.set()
+                    return
+                }
+                if toolbarState.activeTool == .none {
+                    NSCursor.openHand.set()
+                } else if toolbarState.activeTool == .text {
+                    NSCursor.iBeam.set()
+                } else {
+                    NSCursor.crosshair.set()
+                }
+                return
+            }
+        }
+        NSCursor.arrow.set()
+    }
+
+    private func annotationBounds(for item: StrokeAnnotation) -> NSRect {
+        switch item.tool {
+        case .text:
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 3
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: item.lineWidth, weight: .semibold),
+                .paragraphStyle: paragraph
+            ]
+            let attrStr = NSAttributedString(string: item.text, attributes: attrs)
+            let rect = attrStr.boundingRect(
+                with: NSSize(width: 480, height: 1000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+            return NSRect(
+                x: item.startPoint.x,
+                y: item.startPoint.y - rect.height + item.lineWidth * 0.65,
+                width: max(24, ceil(rect.width) + 4),
+                height: max(item.lineWidth + 4, ceil(rect.height) + 4)
+            )
+        case .step:
+            let r = max(12, item.lineWidth * 3.4)
+            return NSRect(x: item.startPoint.x - r, y: item.startPoint.y - r, width: r * 2, height: r * 2)
+        case .rectangle, .ellipse, .line, .arrow:
+            return NSRect(
+                x: min(item.startPoint.x, item.endPoint.x),
+                y: min(item.startPoint.y, item.endPoint.y),
+                width: max(8, abs(item.endPoint.x - item.startPoint.x)),
+                height: max(8, abs(item.endPoint.y - item.startPoint.y))
+            )
+        case .mosaic:
+            if item.mosaicShape == .rectangle {
+                return NSRect(
+                    x: min(item.startPoint.x, item.endPoint.x),
+                    y: min(item.startPoint.y, item.endPoint.y),
+                    width: max(8, abs(item.endPoint.x - item.startPoint.x)),
+                    height: max(8, abs(item.endPoint.y - item.startPoint.y))
+                )
+            }
+            fallthrough
+        case .pen, .highlight:
+            guard let first = item.points.first else {
+                return NSRect(origin: item.startPoint, size: NSSize(width: 10, height: 10))
+            }
+            var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+            for pt in item.points {
+                minX = min(minX, pt.x); maxX = max(maxX, pt.x)
+                minY = min(minY, pt.y); maxY = max(maxY, pt.y)
+            }
+            return NSRect(x: minX, y: minY, width: max(10, maxX - minX), height: max(10, maxY - minY))
+        case .none:
+            return .zero
+        }
+    }
+
+    private func pointToSegmentDistance(_ p: NSPoint, _ a: NSPoint, _ b: NSPoint) -> CGFloat {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        if lenSq < 0.001 { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        let proj = NSPoint(x: a.x + t * dx, y: a.y + t * dy)
+        return hypot(p.x - proj.x, p.y - proj.y)
+    }
+
+    private func hitTestDraggableAnnotation(at point: NSPoint) -> Int? {
+        let active = toolbarState.activeTool
+        for idx in stride(from: annotations.count - 1, through: 0, by: -1) {
+            let item = annotations[idx]
+            // Decide which annotation types are grabbable in the current tool mode:
+            // - Text tool: grab any existing text (move or double-click edit)
+            // - Step tool: grab any existing step badge
+            // - Arrow/none tool: grab ANY annotation on canvas!
+            let eligible: Bool
+            switch active {
+            case .none:
+                eligible = true
+            case .text:
+                eligible = (item.tool == .text)
+            case .step:
+                eligible = (item.tool == .step)
+            default:
+                eligible = false
+            }
+            guard eligible else { continue }
+
+            let box = annotationBounds(for: item)
+            switch item.tool {
+            case .text, .step:
+                if box.insetBy(dx: -8, dy: -8).contains(point) {
+                    return idx
+                }
+            case .line, .arrow:
+                if pointToSegmentDistance(point, item.startPoint, item.endPoint) <= max(10, item.lineWidth + 6) {
+                    return idx
+                }
+            case .rectangle, .ellipse:
+                if box.insetBy(dx: -8, dy: -8).contains(point) {
+                    return idx
+                }
+            case .mosaic:
+                if item.mosaicShape == .rectangle {
+                    if box.insetBy(dx: -4, dy: -4).contains(point) { return idx }
+                } else {
+                    let tol = max(12, item.lineWidth * 0.6)
+                    if item.points.contains(where: { hypot($0.x - point.x, $0.y - point.y) <= tol }) {
+                        return idx
+                    }
+                }
+            case .pen, .highlight:
+                let tol = max(10, item.lineWidth * 0.65)
+                if item.points.contains(where: { hypot($0.x - point.x, $0.y - point.y) <= tol }) {
+                    return idx
+                }
+            case .none:
+                break
+            }
+        }
+        return nil
+    }
+
+    private func clampPointToBounds(_ point: NSPoint) -> NSPoint {
+        NSPoint(
+            x: max(0, min(bounds.width, point.x)),
+            y: max(0, min(bounds.height, point.y))
+        )
+    }
+
+    private func recomputeNextStepNumber() {
+        let maxExisting = annotations.filter { $0.tool == .step }.map(\.stepNumber).max() ?? 0
+        nextStepNumber = maxExisting + 1
+    }
+
+    private func notifyUndoState() {
+        onAnnotationsChanged?(!undoHistory.isEmpty, !redoHistory.isEmpty)
+    }
+}
+
+// MARK: - Screenshot Overlay Controller
+
+@MainActor
+final class ScreenshotOverlayController {
+    var onActiveStateChanged: ((Bool) -> Void)?
+    var onToast: ((String) -> Void)?
+    var onRequestOCR: ((CGImage, NSPoint, Bool) -> Void)?
+    var onRequestPin: ((NSImage, NSRect) -> Void)?
+    var onRequestScrollCapture: ((NSScreen, NSRect) -> Void)?
+
+    private(set) var isActive: Bool = false
+
+    private var overlayWindow: ScreenshotOverlayWindow?
+    private var canvasView: ScreenshotCanvasView?
+    private var toolbarPanel: ScreenshotToolbarPanel?
+    private var toolbarRootView: NSView?
+    private var toolbarGlassView: NSView?
+    private var toolbarHostingView: FirstMouseHostingView<ScreenshotToolbarView>?
+    private var toolbarState = ScreenshotToolbarState()
+    private var localKeyMonitor: Any?
+    private var currentScreen: NSScreen?
+
+    func beginCapture(mode: ScreenshotEntryMode = .full) {
+        if isActive {
+            cancel()
+        }
+
+        if !ScreenCaptureService.shared.hasScreenCapturePermission() {
+            _ = ScreenCaptureService.shared.requestScreenCapturePermission()
+            onToast?("请先在「系统设置 → 录屏与系统录音」勾选「SnapFlow」")
+            ScreenCaptureService.shared.openScreenCaptureSettings()
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let snapshot = try await ScreenCaptureService.shared.captureActiveScreen()
+                self.presentOverlay(snapshot: snapshot, mode: mode)
+            } catch {
+                self.onToast?(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancel() {
+        teardown()
+    }
+
+    private func presentOverlay(snapshot: CapturedScreenSnapshot, mode: ScreenshotEntryMode) {
+        teardown()
+
+        currentScreen = snapshot.screen
+        toolbarState = ScreenshotToolbarState()
+
+        let win = ScreenshotOverlayWindow(screen: snapshot.screen)
+        let canvas = ScreenshotCanvasView(snapshot: snapshot, toolbarState: toolbarState, entryMode: mode)
+        canvas.frame = NSRect(origin: .zero, size: snapshot.screen.frame.size)
+        win.contentView = canvas
+
+        canvas.onSelectionChanged = { [weak self] rect in
+            guard let self else { return }
+            if let rect, self.toolbarPanel?.isVisible == true {
+                self.positionToolbar(for: rect)
+            }
+        }
+        canvas.onSelectionFinalized = { [weak self] rect in
+            self?.showToolbar(for: rect)
+        }
+        canvas.onAnnotationsChanged = { [weak self] canUndo, canRedo in
+            self?.toolbarState.canUndo = canUndo
+            self?.toolbarState.canRedo = canRedo
+        }
+        canvas.onQuickCompleteSelection = { [weak self] rect in
+            guard let self else { return }
+            switch mode {
+            case .quickOCR:
+                self.performOCR(autoTranslate: false)
+            case .quickTranslate:
+                self.performOCR(autoTranslate: true)
+            case .directScroll:
+                self.beginScrollCapture(fromLocalRect: rect)
+            case .full:
+                self.showToolbar(for: rect)
+            }
+        }
+        canvas.onCopyColor = { [weak self] colorStr in
+            self?.teardown()
+            self?.onToast?("已复制颜色 \(colorStr) ✓")
+        }
+        canvas.onDoubleClickCopy = { [weak self] in
+            self?.performCopyAndFinish()
+        }
+        canvas.onCancel = { [weak self] in
+            self?.teardown()
+        }
+
+        self.overlayWindow = win
+        self.canvasView = canvas
+        self.isActive = true
+        onActiveStateChanged?(true)
+
+        // Pre-paint the full-screen frozen bitmap before ordering front, with all animations disabled,
+        // so the screen stays 100% rock-steady with zero zoom/bounce/flash!
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        NSAnimationContext.current.allowsImplicitAnimation = false
+        win.setFrame(snapshot.screen.frame, display: true)
+        canvas.displayIfNeeded()
+        win.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKey()
+        win.makeFirstResponder(canvas)
+        NSAnimationContext.endGrouping()
+        CATransaction.commit()
+        installKeyMonitor()
+    }
+
+    private func showToolbar(for localRect: NSRect) {
+        if toolbarPanel == nil {
+            let initialSize = NSSize(width: 720, height: 42)
+            let inset = LiquidGlassWindowHelper.shadowHaloInset
+            let panel = ScreenshotToolbarPanel(
+                contentRect: NSRect(x: 0, y: 0, width: initialSize.width + inset * 2, height: initialSize.height + inset * 2)
+            )
+
+            let useNativeGlass: Bool
+            if #available(macOS 26.0, *) {
+                useNativeGlass = true
+            } else {
+                useNativeGlass = false
+            }
+
+            let view = ScreenshotToolbarView(
+                state: toolbarState,
+                usesNativeGlassContainer: useNativeGlass,
+                onSelectTool: { [weak self] tool in
+                    guard let self else { return }
+                    self.canvasView?.commitActiveTextFieldIfNeeded()
+                    self.toolbarState.activeTool = tool
+                    if let sel = self.canvasView?.selectionRect {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.positionToolbar(for: sel)
+                        }
+                    }
+                },
+                onStyleChanged: { [weak self] in
+                    self?.canvasView?.refreshActiveTextEditorStyle()
+                },
+                onUndo: { [weak self] in self?.canvasView?.undo() },
+                onRedo: { [weak self] in self?.canvasView?.redo() },
+                onScrollCapture: { [weak self] in
+                    if let sel = self?.canvasView?.selectionRect {
+                        self?.beginScrollCapture(fromLocalRect: sel)
+                    }
+                },
+                onPin: { [weak self] in self?.performPin() },
+                onOCR: { [weak self] in self?.performOCR(autoTranslate: false) },
+                onTranslate: { [weak self] in self?.performOCR(autoTranslate: true) },
+                onToggleRoundedShadow: { [weak self] in
+                    guard let self else { return }
+                    self.toolbarState.roundedShadowEnabled.toggle()
+                    AppSettings.shared.screenshotRoundedShadow = self.toolbarState.roundedShadowEnabled
+                },
+                onSavePNG: { [weak self] in self?.performSave(asPDF: false) },
+                onSavePDF: { [weak self] in self?.performSave(asPDF: true) },
+                onCancel: { [weak self] in self?.teardown() },
+                onConfirmCopy: { [weak self] in self?.performCopyAndFinish() }
+            )
+
+            let hosting = FirstMouseHostingView(rootView: view)
+            let attached = LiquidGlassWindowHelper.attach(
+                hostingView: hosting,
+                to: panel,
+                contentSize: initialSize,
+                cornerRadius: 15
+            )
+            self.toolbarPanel = panel
+            self.toolbarHostingView = hosting
+            self.toolbarRootView = attached.rootView
+            self.toolbarGlassView = attached.glassView
+        }
+
+        positionToolbar(for: localRect)
+        toolbarPanel?.orderFrontRegardless()
+    }
+
+    private func positionToolbar(for localRect: NSRect) {
+        guard let panel = toolbarPanel,
+              let hosting = toolbarHostingView,
+              let rootView = toolbarRootView,
+              let screen = currentScreen else { return }
+
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let width = max(560, ceil(fit.width))
+        let height = max(40, ceil(fit.height))
+
+        let sOrigin = screen.frame.origin
+        let globalSel = NSRect(
+            x: sOrigin.x + localRect.origin.x,
+            y: sOrigin.y + localRect.origin.y,
+            width: localRect.width,
+            height: localRect.height
+        )
+
+        let bounds = screen.frame.insetBy(dx: 10, dy: 10)
+        var x = globalSel.maxX - width
+        x = max(bounds.minX, min(bounds.maxX - width, x))
+
+        var y = globalSel.minY - height - 10
+        if y < bounds.minY {
+            y = globalSel.maxY + 10
+        }
+        if y + height > bounds.maxY {
+            y = bounds.minY + 12
+        }
+
+        let visualFrame = NSRect(x: x, y: y, width: width, height: height)
+        LiquidGlassWindowHelper.layout(
+            panel: panel,
+            rootView: rootView,
+            glassView: toolbarGlassView,
+            hostingView: hosting,
+            visualFrame: visualFrame
+        )
+    }
+
+    // MARK: - Actions
+
+    private func performCopyAndFinish() {
+        guard let result = canvasView?.renderCroppedImage(applyRoundedShadow: toolbarState.roundedShadowEnabled) else {
+            teardown()
+            return
+        }
+        teardown()
+        ScreenCaptureService.shared.copyToPasteboard(result.cgImage, pointSize: result.pointSize)
+        ClipboardHistoryStore.shared.checkPasteboard()
+        onToast?("截图已复制到剪贴板 ✓")
+    }
+
+    private func performPin() {
+        guard let canvas = canvasView,
+              let sel = canvas.selectionRect,
+              let screen = currentScreen,
+              let result = canvas.renderCroppedImage(applyRoundedShadow: false) else {
+            teardown()
+            return
+        }
+        let globalRect = NSRect(
+            x: screen.frame.origin.x + sel.origin.x,
+            y: screen.frame.origin.y + sel.origin.y,
+            width: sel.width,
+            height: sel.height
+        )
+        let nsImage = NSImage(cgImage: result.cgImage, size: result.pointSize)
+        teardown()
+        onRequestPin?(nsImage, globalRect)
+    }
+
+    private func performOCR(autoTranslate: Bool) {
+        guard let canvas = canvasView,
+              let sel = canvas.selectionRect,
+              let screen = currentScreen,
+              let result = canvas.renderCroppedImage(applyRoundedShadow: false) else {
+            teardown()
+            return
+        }
+        let anchor = NSPoint(
+            x: screen.frame.origin.x + sel.midX,
+            y: screen.frame.origin.y + sel.midY
+        )
+        teardown()
+        onRequestOCR?(result.cgImage, anchor, autoTranslate)
+    }
+
+    private func performSave(asPDF: Bool) {
+        let forcePanel = NSEvent.modifierFlags.contains(.option)
+        guard let result = canvasView?.renderCroppedImage(applyRoundedShadow: toolbarState.roundedShadowEnabled) else {
+            teardown()
+            return
+        }
+        teardown()
+        if let url = ScreenCaptureService.shared.saveImage(
+            result.cgImage,
+            pointSize: result.pointSize,
+            defaultAsPDF: asPDF,
+            filePrefix: "SnapFlow截图",
+            forceSavePanel: forcePanel
+        ) {
+            let folderName = url.deletingLastPathComponent().lastPathComponent
+            onToast?("已保存到「\(folderName)」/\(url.lastPathComponent) ✓")
+        }
+    }
+
+    private func beginScrollCapture(fromLocalRect localRect: NSRect) {
+        guard let screen = currentScreen else {
+            teardown()
+            return
+        }
+        let globalRect = NSRect(
+            x: screen.frame.origin.x + localRect.origin.x,
+            y: screen.frame.origin.y + localRect.origin.y,
+            width: localRect.width,
+            height: localRect.height
+        )
+        teardown()
+        onRequestScrollCapture?(screen, globalRect)
+    }
+
+    // MARK: - Keyboard Shortcuts Inside Overlay
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isActive else { return event }
+
+            // If user is typing inside inline text box, let NSTextField / IME handle all keys cleanly
+            if self.canvasView?.hasActiveTextEditor == true || self.overlayWindow?.firstResponder is NSTextView {
+                return event
+            }
+
+            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let keyCode = event.keyCode
+
+            if keyCode == UInt16(kVK_Escape) {
+                self.teardown()
+                return nil
+            }
+
+            if keyCode == UInt16(kVK_Return) || keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+                if self.canvasView?.selectionRect != nil {
+                    self.performCopyAndFinish()
+                }
+                return nil
+            }
+
+            if (keyCode == UInt16(kVK_Delete) || keyCode == UInt16(kVK_ForwardDelete)) && mods.isEmpty {
+                if self.canvasView?.deleteSelectedAnnotation() == true {
+                    return nil
+                }
+            }
+
+            // Undo / Redo / Save
+            if mods == [.command] && keyCode == UInt16(kVK_ANSI_Z) {
+                self.canvasView?.undo()
+                return nil
+            }
+            if mods == [.command, .shift] && keyCode == UInt16(kVK_ANSI_Z) {
+                self.canvasView?.redo()
+                return nil
+            }
+            if mods == [.command] && keyCode == UInt16(kVK_ANSI_S) {
+                if self.canvasView?.selectionRect != nil {
+                    self.performSave(asPDF: false)
+                }
+                return nil
+            }
+
+            guard mods.isEmpty else { return event }
+
+            // Before selection finalized: Color Picker + Fullscreen + Previous area
+            if self.canvasView?.selectionRect == nil {
+                switch keyCode {
+                case UInt16(kVK_ANSI_H):
+                    _ = self.canvasView?.copyHoveredPixelColor(asHex: true)
+                    return nil
+                case UInt16(kVK_ANSI_R):
+                    _ = self.canvasView?.copyHoveredPixelColor(asHex: false)
+                    return nil
+                case UInt16(kVK_ANSI_F):
+                    self.canvasView?.selectFullScreen()
+                    return nil
+                case UInt16(kVK_ANSI_D):
+                    if let last = AppSettings.shared.lastScreenshotRect, let screen = self.currentScreen {
+                        let local = NSRect(
+                            x: last.origin.x - screen.frame.origin.x,
+                            y: last.origin.y - screen.frame.origin.y,
+                            width: last.width,
+                            height: last.height
+                        )
+                        self.canvasView?.selectRect(local)
+                    }
+                    return nil
+                default:
+                    return event
+                }
+            }
+
+            // Selection finalized: quick tool & action keys
+            switch keyCode {
+            case UInt16(kVK_ANSI_1): self.toggleTool(.rectangle); return nil
+            case UInt16(kVK_ANSI_2): self.toggleTool(.ellipse); return nil
+            case UInt16(kVK_ANSI_3): self.toggleTool(.line); return nil
+            case UInt16(kVK_ANSI_4): self.toggleTool(.arrow); return nil
+            case UInt16(kVK_ANSI_5): self.toggleTool(.pen); return nil
+            case UInt16(kVK_ANSI_6): self.toggleTool(.mosaic); return nil
+            case UInt16(kVK_ANSI_7): self.toggleTool(.text); return nil
+            case UInt16(kVK_ANSI_8): self.toggleTool(.step); return nil
+            case UInt16(kVK_ANSI_9): self.toggleTool(.highlight); return nil
+            case UInt16(kVK_ANSI_P): self.performPin(); return nil
+            case UInt16(kVK_ANSI_O): self.performOCR(autoTranslate: false); return nil
+            case UInt16(kVK_ANSI_T): self.performOCR(autoTranslate: true); return nil
+            case UInt16(kVK_ANSI_S):
+                if let sel = self.canvasView?.selectionRect {
+                    self.beginScrollCapture(fromLocalRect: sel)
+                }
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func toggleTool(_ tool: AnnotationTool) {
+        toolbarState.activeTool = (toolbarState.activeTool == tool) ? .none : tool
+        if let sel = canvasView?.selectionRect {
+            DispatchQueue.main.async { [weak self] in
+                self?.positionToolbar(for: sel)
+            }
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+    }
+
+    private func teardown() {
+        removeKeyMonitor()
+        toolbarPanel?.orderOut(nil)
+        toolbarPanel = nil
+        toolbarRootView = nil
+        toolbarGlassView = nil
+        toolbarHostingView = nil
+        overlayWindow?.orderOut(nil)
+        overlayWindow = nil
+        canvasView = nil
+        currentScreen = nil
+        NSCursor.arrow.set()
+        if isActive {
+            isActive = false
+            onActiveStateChanged?(false)
+        }
+    }
+}
