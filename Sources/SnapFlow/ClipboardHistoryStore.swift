@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import ImageIO
 
 enum ClipboardItemKind: String, Codable {
     case text
@@ -68,7 +69,9 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
             }
             return "图片"
         }
-        let collapsed = text
+        // Only inspect the leading window so huge 500 KB pastes never copy/scan the whole string!
+        let head = text.count > 360 ? String(text.prefix(360)) : text
+        let collapsed = head
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\t", with: " ")
@@ -85,17 +88,45 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
             parts.append("\(w)×\(h)")
         }
         if let bytes = imageByteSize {
-            parts.append(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+            parts.append(ClipboardHistoryStore.formatByteCountFast(bytes))
         }
         return parts.joined(separator: " · ")
     }
+}
+
+struct ClipboardItemCounts: Equatable {
+    var all: Int = 0
+    var text: Int = 0
+    var image: Int = 0
+    var starred: Int = 0
+    var byTag: [StarTag: Int] = [:]
+    var allProtected: Bool = true
+
+    func count(for tag: StarTag) -> Int {
+        byTag[tag] ?? 0
+    }
+}
+
+struct ClipboardSearchEntry {
+    let singleLinePreview: String
+    let imageMeta: String
+    let searchableLower: String
+    let isImage: Bool
 }
 
 @MainActor
 final class ClipboardHistoryStore: ObservableObject {
     static let shared = ClipboardHistoryStore()
 
-    @Published private(set) var items: [ClipboardItem] = []
+    @Published private(set) var items: [ClipboardItem] = [] {
+        didSet {
+            rebuildDerivedCaches()
+        }
+    }
+
+    private(set) var cachedSortedItems: [ClipboardItem] = []
+    private(set) var counts = ClipboardItemCounts()
+    private var searchIndex: [UUID: ClipboardSearchEntry] = [:]
 
     let maxHistoryCount = 200
     private let maxTextChars = 500_000
@@ -106,6 +137,7 @@ final class ClipboardHistoryStore: ObservableObject {
     let imagesDir: URL
 
     private let thumbnailCache = NSCache<NSUUID, NSImage>()
+    private let previewImageCache = NSCache<NSUUID, NSImage>()
     private let fullImageCache = NSCache<NSUUID, NSImage>()
     private var pollTimer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
@@ -137,19 +169,107 @@ final class ClipboardHistoryStore: ObservableObject {
         self.historyFileURL = baseDir.appendingPathComponent("clipboard-history.json")
         self.imagesDir = baseDir.appendingPathComponent("images", isDirectory: true)
 
-        thumbnailCache.countLimit = 140
+        thumbnailCache.countLimit = 200
+        previewImageCache.countLimit = 24
         fullImageCache.countLimit = 10
         ensureDirectories()
         load()
     }
 
     var sortedItems: [ClipboardItem] {
-        items.sorted { lhs, rhs in
+        cachedSortedItems
+    }
+
+    nonisolated static func formatByteCountFast(_ bytes: Int) -> String {
+        if bytes < 1000 { return "\(bytes) B" }
+        let kb = Double(bytes) / 1000.0
+        if kb < 1000.0 { return String(format: "%.0f KB", kb) }
+        let mb = kb / 1000.0
+        return String(format: "%.1f MB", mb)
+    }
+
+    func cachedPreviewText(for item: ClipboardItem) -> String {
+        searchIndex[item.id]?.singleLinePreview ?? item.singleLinePreview
+    }
+
+    func cachedImageMeta(for item: ClipboardItem) -> String {
+        searchIndex[item.id]?.imageMeta ?? item.formattedImageMeta
+    }
+
+    func matchesQuery(_ lowerQuery: String, item: ClipboardItem) -> Bool {
+        if let entry = searchIndex[item.id] {
+            return entry.searchableLower.contains(lowerQuery)
+        }
+        if let text = item.text, text.range(of: lowerQuery, options: .caseInsensitive) != nil { return true }
+        if let app = item.sourceAppName, app.range(of: lowerQuery, options: .caseInsensitive) != nil { return true }
+        if let tag = item.starTag, tag.label.contains(lowerQuery) { return true }
+        if item.kind == .image {
+            if let ocr = item.ocrText, ocr.range(of: lowerQuery, options: .caseInsensitive) != nil { return true }
+            if "图片".contains(lowerQuery) || "image".contains(lowerQuery) || "png".contains(lowerQuery) { return true }
+            if item.formattedImageMeta.range(of: lowerQuery, options: .caseInsensitive) != nil { return true }
+        }
+        return false
+    }
+
+    private func rebuildDerivedCaches() {
+        cachedSortedItems = items.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned {
                 return lhs.isPinned && !rhs.isPinned
             }
             return lhs.lastCopiedAt > rhs.lastCopiedAt
         }
+
+        var nextCounts = ClipboardItemCounts()
+        nextCounts.all = items.count
+        nextCounts.allProtected = true
+        var nextIndex: [UUID: ClipboardSearchEntry] = [:]
+        nextIndex.reserveCapacity(items.count)
+
+        for item in items {
+            if item.kind == .text {
+                nextCounts.text += 1
+            } else {
+                nextCounts.image += 1
+            }
+            if let tag = item.starTag {
+                nextCounts.starred += 1
+                nextCounts.byTag[tag, default: 0] += 1
+            }
+            if !item.isProtected {
+                nextCounts.allProtected = false
+            }
+
+            let preview = item.singleLinePreview
+            let imgMeta = item.kind == .image ? item.formattedImageMeta : ""
+            var parts: [String] = []
+            parts.reserveCapacity(5)
+            if let text = item.text, !text.isEmpty {
+                // Index up to 64 KB per entry (covers any normal article/doc while keeping memory light)
+                let slice = text.count > 65_536 ? String(text.prefix(65_536)) : text
+                parts.append(slice.lowercased())
+            }
+            if let app = item.sourceAppName, !app.isEmpty {
+                parts.append(app.lowercased())
+            }
+            if let tag = item.starTag {
+                parts.append(tag.label)
+            }
+            if item.kind == .image {
+                if let ocr = item.ocrText, !ocr.isEmpty {
+                    parts.append(ocr.lowercased())
+                }
+                parts.append("图片 image png \(imgMeta.lowercased())")
+            }
+            nextIndex[item.id] = ClipboardSearchEntry(
+                singleLinePreview: preview,
+                imageMeta: imgMeta,
+                searchableLower: parts.joined(separator: "\n"),
+                isImage: item.kind == .image
+            )
+        }
+
+        counts = nextCounts
+        searchIndex = nextIndex
     }
 
     func startMonitoring() {
@@ -563,6 +683,7 @@ final class ClipboardHistoryStore: ObservableObject {
             let removed = items.remove(at: idx)
             removeImageFileIfNeeded(for: removed)
             thumbnailCache.removeObject(forKey: id as NSUUID)
+            previewImageCache.removeObject(forKey: id as NSUUID)
             fullImageCache.removeObject(forKey: id as NSUUID)
             save()
         }
@@ -573,10 +694,70 @@ final class ClipboardHistoryStore: ObservableObject {
         for item in toRemove {
             removeImageFileIfNeeded(for: item)
             thumbnailCache.removeObject(forKey: item.id as NSUUID)
+            previewImageCache.removeObject(forKey: item.id as NSUUID)
             fullImageCache.removeObject(forKey: item.id as NSUUID)
         }
         items.removeAll(where: { !$0.isProtected })
         save()
+    }
+
+    func cachedThumbnail(for id: UUID) -> NSImage? {
+        thumbnailCache.object(forKey: id as NSUUID)
+    }
+
+    func cachedPreviewImage(for id: UUID) -> NSImage? {
+        previewImageCache.object(forKey: id as NSUUID) ?? fullImageCache.object(forKey: id as NSUUID)
+    }
+
+    func loadThumbnailAsync(for item: ClipboardItem) async -> NSImage? {
+        guard item.kind == .image, let fileName = item.imageFileName else { return nil }
+        if let cached = thumbnailCache.object(forKey: item.id as NSUUID) {
+            return cached
+        }
+        let url = imagesDir.appendingPathComponent(fileName)
+        let decoded = await Task.detached(priority: .userInitiated) {
+            Self.decodeDownsampledImage(from: url, maxPixelSize: 180)
+        }.value
+        if let decoded {
+            thumbnailCache.setObject(decoded, forKey: item.id as NSUUID)
+        }
+        return decoded
+    }
+
+    func loadPreviewImageAsync(for item: ClipboardItem) async -> NSImage? {
+        guard item.kind == .image, let fileName = item.imageFileName else { return nil }
+        if let cached = previewImageCache.object(forKey: item.id as NSUUID) {
+            return cached
+        }
+        let url = imagesDir.appendingPathComponent(fileName)
+        let decoded = await Task.detached(priority: .userInitiated) {
+            Self.decodeDownsampledImage(from: url, maxPixelSize: 1280)
+        }.value
+        if let decoded {
+            previewImageCache.setObject(decoded, forKey: item.id as NSUUID)
+        }
+        return decoded
+    }
+
+    func prewarmThumbnails(for items: [ClipboardItem]) {
+        let targets: [(UUID, URL)] = items.prefix(18).compactMap { item in
+            guard item.kind == .image,
+                  let fileName = item.imageFileName,
+                  thumbnailCache.object(forKey: item.id as NSUUID) == nil else {
+                return nil
+            }
+            return (item.id, imagesDir.appendingPathComponent(fileName))
+        }
+        guard !targets.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for (id, url) in targets {
+                if let img = Self.decodeDownsampledImage(from: url, maxPixelSize: 180) {
+                    await MainActor.run {
+                        ClipboardHistoryStore.shared.thumbnailCache.setObject(img, forKey: id as NSUUID)
+                    }
+                }
+            }
+        }
     }
 
     func thumbnail(for item: ClipboardItem) -> NSImage? {
@@ -585,8 +766,7 @@ final class ClipboardHistoryStore: ObservableObject {
             return cached
         }
         let url = imagesDir.appendingPathComponent(fileName)
-        guard let img = NSImage(contentsOf: url) else { return nil }
-        let thumb = makeThumbnail(from: img, maxDimension: 180) ?? img
+        guard let thumb = Self.decodeDownsampledImage(from: url, maxPixelSize: 180) else { return nil }
         thumbnailCache.setObject(thumb, forKey: item.id as NSUUID)
         return thumb
     }
@@ -602,6 +782,24 @@ final class ClipboardHistoryStore: ObservableObject {
         return img
     }
 
+    /// Hardware-accelerated ImageIO downsampling: decodes straight to target pixel size without expanding multi-megapixel bitmaps in RAM.
+    nonisolated private static func decodeDownsampledImage(from url: URL, maxPixelSize: Int) -> NSImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+            return NSImage(contentsOf: url)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+            return NSImage(contentsOf: url)
+        }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
     // MARK: - Persistence & Helpers
 
     private func trimExcessItems() {
@@ -614,6 +812,7 @@ final class ClipboardHistoryStore: ObservableObject {
         for item in evicted {
             removeImageFileIfNeeded(for: item)
             thumbnailCache.removeObject(forKey: item.id as NSUUID)
+            previewImageCache.removeObject(forKey: item.id as NSUUID)
             fullImageCache.removeObject(forKey: item.id as NSUUID)
         }
         items = protectedItems + keptRegular

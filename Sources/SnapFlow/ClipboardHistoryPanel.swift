@@ -73,9 +73,33 @@ final class ClipboardPreviewPanel: NSPanel {
 
 @MainActor
 final class ClipboardPanelViewModel: ObservableObject {
-    @Published var searchText: String = ""
-    @Published var filterMode: ClipboardFilterMode = .all
-    @Published var starFilter: StarFilterSelection = .none
+    @Published var searchText: String = "" {
+        didSet {
+            guard searchText != oldValue else { return }
+            if selectedIndex != 0 { selectedIndex = 0 }
+            if confirmClear { confirmClear = false }
+            if starPickerItemID != nil { starPickerItemID = nil }
+            recomputeDisplayedItemsSilently(from: .shared)
+        }
+    }
+    @Published var filterMode: ClipboardFilterMode = .all {
+        didSet {
+            guard filterMode != oldValue else { return }
+            if selectedIndex != 0 { selectedIndex = 0 }
+            if confirmClear { confirmClear = false }
+            if starPickerItemID != nil { starPickerItemID = nil }
+            recomputeDisplayedItemsSilently(from: .shared)
+        }
+    }
+    @Published var starFilter: StarFilterSelection = .none {
+        didSet {
+            guard starFilter != oldValue else { return }
+            if selectedIndex != 0 { selectedIndex = 0 }
+            if confirmClear { confirmClear = false }
+            if starPickerItemID != nil { starPickerItemID = nil }
+            recomputeDisplayedItemsSilently(from: .shared)
+        }
+    }
     @Published var selectedIndex: Int = 0
     @Published var autoPasteEnabled: Bool = AppSettings.shared.clipboardAutoPaste
     @Published var confirmClear: Bool = false
@@ -83,6 +107,7 @@ final class ClipboardPanelViewModel: ObservableObject {
     @Published var focusTrigger: Int = 0
     @Published var collageMode: Bool = false
     @Published var collageSelectedIDs: [UUID] = []
+    private(set) var displayedItems: [ClipboardItem] = []
 
     func toggleCollageSelection(for id: UUID) {
         if let idx = collageSelectedIDs.firstIndex(of: id) {
@@ -92,59 +117,117 @@ final class ClipboardPanelViewModel: ObservableObject {
         }
     }
 
-    func filteredItems(from storeItems: [ClipboardItem]) -> [ClipboardItem] {
-        let modeFiltered: [ClipboardItem]
-        switch filterMode {
-        case .all:
-            modeFiltered = storeItems
-        case .text:
-            modeFiltered = storeItems.filter { $0.kind == .text }
-        case .image:
-            modeFiltered = storeItems.filter { $0.kind == .image }
+    private func recomputeDisplayedItemsSilently(from store: ClipboardHistoryStore) {
+        displayedItems = filteredItems(from: store.cachedSortedItems, store: store)
+        let clamped: Int
+        if displayedItems.isEmpty {
+            clamped = 0
+        } else if selectedIndex >= displayedItems.count {
+            clamped = displayedItems.count - 1
+        } else if selectedIndex < 0 {
+            clamped = 0
+        } else {
+            clamped = selectedIndex
         }
-
-        let starFiltered: [ClipboardItem]
-        switch starFilter {
-        case .none:
-            starFiltered = modeFiltered
-        case .anyStar:
-            starFiltered = modeFiltered.filter { $0.starTag != nil }
-        case .color(let tag):
-            starFiltered = modeFiltered.filter { $0.starTag == tag }
-        }
-
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return starFiltered }
-
-        return starFiltered.filter { item in
-            if let text = item.text, text.lowercased().contains(query) {
-                return true
-            }
-            if let app = item.sourceAppName, app.lowercased().contains(query) {
-                return true
-            }
-            if let tag = item.starTag, tag.label.contains(query) {
-                return true
-            }
-            if item.kind == .image {
-                if let ocr = item.ocrText, ocr.lowercased().contains(query) {
-                    return true
-                }
-                if "图片".contains(query) || "image".contains(query) || "png".contains(query) || item.formattedImageMeta.lowercased().contains(query) {
-                    return true
-                }
-            }
-            return false
+        if selectedIndex != clamped {
+            selectedIndex = clamped
         }
     }
 
+    func refreshDisplayedItems(from store: ClipboardHistoryStore) {
+        objectWillChange.send()
+        recomputeDisplayedItemsSilently(from: store)
+    }
+
+    func filteredItems(from storeItems: [ClipboardItem], store: ClipboardHistoryStore? = nil) -> [ClipboardItem] {
+        let activeStore = store ?? ClipboardHistoryStore.shared
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasQuery = !query.isEmpty
+        var result: [ClipboardItem] = []
+        result.reserveCapacity(storeItems.count)
+
+        for item in storeItems {
+            switch filterMode {
+            case .all:
+                break
+            case .text:
+                if item.kind != .text { continue }
+            case .image:
+                if item.kind != .image { continue }
+            }
+
+            switch starFilter {
+            case .none:
+                break
+            case .anyStar:
+                if item.starTag == nil { continue }
+            case .color(let tag):
+                if item.starTag != tag { continue }
+            }
+
+            if hasQuery && !activeStore.matchesQuery(query, item: item) {
+                continue
+            }
+            result.append(item)
+        }
+        return result
+    }
+
     func clampSelection(count: Int) {
+        let target: Int
         if count <= 0 {
-            selectedIndex = 0
+            target = 0
         } else if selectedIndex >= count {
-            selectedIndex = count - 1
+            target = count - 1
         } else if selectedIndex < 0 {
-            selectedIndex = 0
+            target = 0
+        } else {
+            target = selectedIndex
+        }
+        if selectedIndex != target {
+            selectedIndex = target
+        }
+    }
+}
+
+private struct ClipboardRowThumbnailView: View {
+    let item: ClipboardItem
+    let store: ClipboardHistoryStore
+    @State private var thumb: NSImage? = nil
+
+    var body: some View {
+        Group {
+            if let img = thumb ?? store.cachedThumbnail(for: item.id) {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.medium)
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+                    .overlay(
+                        Image(systemName: "photo")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary.opacity(0.6))
+                    )
+            }
+        }
+        .frame(width: 50, height: 36)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        )
+        .task(id: item.id) {
+            if let cached = store.cachedThumbnail(for: item.id) {
+                thumb = cached
+                return
+            }
+            let loaded = await store.loadThumbnailAsync(for: item)
+            if !Task.isCancelled {
+                thumb = loaded
+            }
         }
     }
 }
@@ -276,8 +359,15 @@ struct ClipboardSidePreviewView: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
+                        let rawText = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let previewText: String = {
+                            if rawText.count > 12_000 {
+                                return String(rawText.prefix(12_000)) + "\n\n…（预览仅显示前 12,000 字，全文共 \(rawText.count) 字，粘贴时完整输出）"
+                            }
+                            return rawText
+                        }()
                         ScrollView(.vertical, showsIndicators: true) {
-                            Text((item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                            Text(previewText)
                                 .font(.system(size: 13.5))
                                 .foregroundStyle(.primary)
                                 .lineSpacing(3.5)
@@ -438,18 +528,18 @@ struct ClipboardHistoryView: View {
     let onOCRImageItem: (ClipboardItem) -> Void
     let onUpscaleImageItem: (ClipboardItem) -> Void
     let onCollageImages: ([UUID], ClipboardHistoryStore.CollageDirection) -> Void
-    let onHighlightChanged: (ClipboardItem?) -> Void
+    let onHighlightChanged: (ClipboardItem?, Bool) -> Void
     let onClose: () -> Void
 
     @FocusState private var isSearchFocused: Bool
     private let cornerRadius: CGFloat = 22
 
     private var displayedItems: [ClipboardItem] {
-        vm.filteredItems(from: store.sortedItems)
+        vm.displayedItems
     }
 
     private var selectedItem: ClipboardItem? {
-        let list = displayedItems
+        let list = vm.displayedItems
         guard vm.selectedIndex >= 0, vm.selectedIndex < list.count else { return nil }
         return list[vm.selectedIndex]
     }
@@ -465,32 +555,23 @@ struct ClipboardHistoryView: View {
         .frame(width: 420, height: 560)
         .onChange(of: vm.focusTrigger) { _, _ in
             isSearchFocused = true
-            onHighlightChanged(selectedItem)
+            onHighlightChanged(selectedItem, true)
         }
         .onChange(of: vm.searchText) { _, _ in
-            vm.selectedIndex = 0
-            vm.confirmClear = false
-            vm.starPickerItemID = nil
-            onHighlightChanged(selectedItem)
+            onHighlightChanged(selectedItem, false)
         }
         .onChange(of: vm.filterMode) { _, _ in
-            vm.selectedIndex = 0
-            vm.confirmClear = false
-            vm.starPickerItemID = nil
-            onHighlightChanged(selectedItem)
+            onHighlightChanged(selectedItem, true)
         }
         .onChange(of: vm.starFilter) { _, _ in
-            vm.selectedIndex = 0
-            vm.confirmClear = false
-            vm.starPickerItemID = nil
-            onHighlightChanged(selectedItem)
+            onHighlightChanged(selectedItem, true)
         }
         .onChange(of: vm.selectedIndex) { _, _ in
-            onHighlightChanged(selectedItem)
+            onHighlightChanged(selectedItem, true)
         }
         .onChange(of: store.items) { _, _ in
-            vm.clampSelection(count: displayedItems.count)
-            onHighlightChanged(selectedItem)
+            vm.refreshDisplayedItems(from: store)
+            onHighlightChanged(selectedItem, true)
         }
 
         if usesNativeGlassContainer {
@@ -580,13 +661,14 @@ struct ClipboardHistoryView: View {
 
             // Type filter row: 全部 / 文字 / 图片
             HStack(spacing: 6) {
+                let counts = store.counts
                 ForEach(ClipboardFilterMode.allCases) { mode in
                     let isSelected = (vm.filterMode == mode)
                     let count: Int = {
                         switch mode {
-                        case .all: return store.items.count
-                        case .text: return store.items.filter { $0.kind == .text }.count
-                        case .image: return store.items.filter { $0.kind == .image }.count
+                        case .all: return counts.all
+                        case .text: return counts.text
+                        case .image: return counts.image
                         }
                     }()
                     Button {
@@ -611,8 +693,7 @@ struct ClipboardHistoryView: View {
 
                 Spacer()
 
-                let imageTotal = store.items.filter { $0.kind == .image }.count
-                if imageTotal >= 2 {
+                if counts.image >= 2 {
                     Button {
                         vm.collageMode.toggle()
                         vm.collageSelectedIDs.removeAll()
@@ -644,7 +725,7 @@ struct ClipboardHistoryView: View {
 
             // Star tag filter row: 全部星标 / 红·重要 / 黄·较重要 / 绿·常用 / 蓝·备忘
             HStack(spacing: 5) {
-                let totalStarred = store.items.filter { $0.starTag != nil }.count
+                let totalStarred = store.counts.starred
                 let isAnyStarSelected = (vm.starFilter == .anyStar)
                 Button {
                     vm.starFilter = isAnyStarSelected ? .none : .anyStar
@@ -672,7 +753,7 @@ struct ClipboardHistoryView: View {
 
                 ForEach(StarTag.allCases) { tag in
                     let isSelected = (vm.starFilter == .color(tag))
-                    let tagCount = store.items.filter { $0.starTag == tag }.count
+                    let tagCount = store.counts.count(for: tag)
                     Button {
                         vm.starFilter = isSelected ? .none : .color(tag)
                     } label: {
@@ -809,19 +890,7 @@ struct ClipboardHistoryView: View {
             .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
 
             if item.kind == .image {
-                if let thumb = store.thumbnail(for: item) {
-                    Image(nsImage: thumb)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 50, height: 36)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.6)
-                                .allowsHitTesting(false)
-                        )
-                }
+                ClipboardRowThumbnailView(item: item, store: store)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         if let tag = item.starTag {
@@ -829,7 +898,7 @@ struct ClipboardHistoryView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(tag.swiftUIColor)
                         }
-                        Text(item.singleLinePreview)
+                        Text(store.cachedPreviewText(for: item))
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
@@ -847,7 +916,7 @@ struct ClipboardHistoryView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(tag.swiftUIColor)
                         }
-                        Text(item.singleLinePreview)
+                        Text(store.cachedPreviewText(for: item))
                             .font(.system(size: 13))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
@@ -1132,7 +1201,7 @@ struct ClipboardHistoryView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(store.items.allSatisfy { $0.isProtected })
+                        .disabled(store.counts.allProtected)
                         .help("清空未置顶、未打星标的普通记录")
                     }
                 }
@@ -1148,7 +1217,7 @@ struct ClipboardHistoryView: View {
             parts.append(tag.label)
         }
         if item.kind == .image {
-            let meta = item.formattedImageMeta
+            let meta = store.cachedImageMeta(for: item)
             if !meta.isEmpty { parts.append(meta) }
             if let ocr = item.ocrText, !ocr.isEmpty {
                 parts.append("可搜图内字")
@@ -1190,6 +1259,8 @@ final class ClipboardHistoryPanelController {
     private let previewGlassView: NSView?
 
     private var lastPreviewVisualFrame: NSRect = .zero
+    private var previewDebounceWorkItem: DispatchWorkItem?
+    private var previewImageLoadTask: Task<Void, Never>?
     private var localKeyMonitor: Any?
     private var moveObserver: NSObjectProtocol?
     private var previousApp: NSRunningApplication?
@@ -1227,7 +1298,7 @@ final class ClipboardHistoryPanelController {
         var ocrImageHandler: ((ClipboardItem) -> Void)?
         var upscaleImageHandler: ((ClipboardItem) -> Void)?
         var collageHandler: (([UUID], ClipboardHistoryStore.CollageDirection) -> Void)?
-        var highlightHandler: ((ClipboardItem?) -> Void)?
+        var highlightHandler: ((ClipboardItem?, Bool) -> Void)?
         var closeHandler: (() -> Void)?
 
         let useNativeGlass: Bool
@@ -1248,7 +1319,7 @@ final class ClipboardHistoryPanelController {
             onOCRImageItem: { item in ocrImageHandler?(item) },
             onUpscaleImageItem: { item in upscaleImageHandler?(item) },
             onCollageImages: { ids, dir in collageHandler?(ids, dir) },
-            onHighlightChanged: { item in highlightHandler?(item) },
+            onHighlightChanged: { item, immediate in highlightHandler?(item, immediate) },
             onClose: { closeHandler?() }
         )
 
@@ -1307,8 +1378,8 @@ final class ClipboardHistoryPanelController {
         collageHandler = { [weak self] ids, dir in
             self?.commitCollage(ids: ids, direction: dir)
         }
-        highlightHandler = { [weak self] item in
-            self?.updateSidePreview(for: item)
+        highlightHandler = { [weak self] item, immediate in
+            self?.scheduleSidePreview(for: item, immediate: immediate)
         }
         closeHandler = { [weak self] in
             self?.hide(restorePreviousApp: true)
@@ -1359,6 +1430,9 @@ final class ClipboardHistoryPanelController {
         viewModel.collageSelectedIDs.removeAll()
         viewModel.autoPasteEnabled = AppSettings.shared.clipboardAutoPaste
 
+        viewModel.refreshDisplayedItems(from: ClipboardHistoryStore.shared)
+        ClipboardHistoryStore.shared.prewarmThumbnails(for: viewModel.displayedItems)
+
         positionNearMouse()
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -1366,8 +1440,7 @@ final class ClipboardHistoryPanelController {
         isVisible = true
         installLocalKeyMonitor()
 
-        let list = viewModel.filteredItems(from: ClipboardHistoryStore.shared.sortedItems)
-        updateSidePreview(for: list.first)
+        updateSidePreview(for: viewModel.displayedItems.first)
 
         DispatchQueue.main.async { [weak self] in
             self?.viewModel.focusTrigger += 1
@@ -1376,6 +1449,10 @@ final class ClipboardHistoryPanelController {
 
     func hide(restorePreviousApp: Bool = false) {
         guard isVisible else { return }
+        previewDebounceWorkItem?.cancel()
+        previewDebounceWorkItem = nil
+        previewImageLoadTask?.cancel()
+        previewImageLoadTask = nil
         removeLocalKeyMonitor()
         previewPanel.orderOut(nil)
         isPreviewVisible = false
@@ -1396,29 +1473,70 @@ final class ClipboardHistoryPanelController {
         onVisibilityChanged?(isVisible, frames)
     }
 
-    private func updateSidePreview(for item: ClipboardItem?) {
-        guard isVisible, let item else {
-            previewPanel.orderOut(nil)
-            isPreviewVisible = false
-            lastPreviewVisualFrame = .zero
-            previewState.item = nil
-            previewState.image = nil
-            notifyFrames()
+    private func scheduleSidePreview(for item: ClipboardItem?, immediate: Bool) {
+        previewDebounceWorkItem?.cancel()
+        previewDebounceWorkItem = nil
+
+        if immediate {
+            updateSidePreview(for: item)
             return
         }
 
+        // Debounce side preview panel relayout & async image decode briefly while user types rapidly in search bar
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.updateSidePreview(for: item)
+            }
+        }
+        previewDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+    }
+
+    private func updateSidePreview(for item: ClipboardItem?) {
+        previewImageLoadTask?.cancel()
+        previewImageLoadTask = nil
+
+        guard isVisible, let item else {
+            if isPreviewVisible {
+                previewPanel.orderOut(nil)
+                isPreviewVisible = false
+                lastPreviewVisualFrame = .zero
+                previewState.item = nil
+                previewState.image = nil
+                notifyFrames()
+            }
+            return
+        }
+
+        let sameItem = (previewState.item?.id == item.id && isPreviewVisible)
         previewState.item = item
+
         if item.kind == .image {
-            previewState.image = ClipboardHistoryStore.shared.fullImage(for: item)
-                ?? ClipboardHistoryStore.shared.thumbnail(for: item)
+            let store = ClipboardHistoryStore.shared
+            if let cached = store.cachedPreviewImage(for: item.id) {
+                previewState.image = cached
+            } else {
+                // Show already-cached tiny thumbnail immediately (0ms, zero disk I/O), then upgrade async off main thread!
+                previewState.image = store.cachedThumbnail(for: item.id)
+                let targetID = item.id
+                previewImageLoadTask = Task { @MainActor [weak self] in
+                    let decoded = await store.loadPreviewImageAsync(for: item)
+                    guard !Task.isCancelled, let self, self.isVisible, self.previewState.item?.id == targetID else { return }
+                    if let decoded {
+                        self.previewState.image = decoded
+                    }
+                }
+            }
         } else {
             previewState.image = nil
         }
 
-        repositionPreviewPanel(for: item, image: previewState.image)
-        previewPanel.orderFrontRegardless()
-        isPreviewVisible = true
-        notifyFrames()
+        if !sameItem {
+            repositionPreviewPanel(for: item, image: previewState.image)
+            previewPanel.orderFrontRegardless()
+            isPreviewVisible = true
+            notifyFrames()
+        }
     }
 
     private func repositionPreviewPanel(for item: ClipboardItem?, image: NSImage?) {
@@ -1483,15 +1601,21 @@ final class ClipboardHistoryPanelController {
         y = min(max(y, visible.minY), max(visible.minY, visible.maxY - previewSize.height))
 
         let visualFrame = NSRect(x: x, y: y, width: previewSize.width, height: previewSize.height)
-        lastPreviewVisualFrame = visualFrame
-        LiquidGlassWindowHelper.layout(
-            panel: previewPanel,
-            rootView: previewRootView,
-            glassView: previewGlassView,
-            hostingView: previewHostingView,
-            visualFrame: visualFrame
-        )
-        notifyFrames()
+        let frameChanged = abs(visualFrame.origin.x - lastPreviewVisualFrame.origin.x) > 0.5
+            || abs(visualFrame.origin.y - lastPreviewVisualFrame.origin.y) > 0.5
+            || abs(visualFrame.width - lastPreviewVisualFrame.width) > 0.5
+            || abs(visualFrame.height - lastPreviewVisualFrame.height) > 0.5
+        if frameChanged {
+            lastPreviewVisualFrame = visualFrame
+            LiquidGlassWindowHelper.layout(
+                panel: previewPanel,
+                rootView: previewRootView,
+                glassView: previewGlassView,
+                hostingView: previewHostingView,
+                visualFrame: visualFrame
+            )
+            notifyFrames()
+        }
     }
 
     private func positionNearMouse() {
@@ -1562,19 +1686,44 @@ final class ClipboardHistoryPanelController {
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isVisible else { return event }
 
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let keyCode = event.keyCode
+
+            // Fast-path: let ALL normal typing keys (letters, pinyin, space, backspace) pass straight to TextField in <0.001ms!
+            let isNavigationOrShortcut: Bool = {
+                if keyCode == UInt16(kVK_Escape)
+                    || keyCode == UInt16(kVK_DownArrow)
+                    || keyCode == UInt16(kVK_UpArrow)
+                    || keyCode == UInt16(kVK_Return)
+                    || keyCode == UInt16(kVK_ANSI_KeypadEnter)
+                    || (keyCode == UInt16(kVK_Tab) && mods.isEmpty) {
+                    return true
+                }
+                if mods == [.option] {
+                    return keyCode == UInt16(kVK_ANSI_1) || keyCode == UInt16(kVK_ANSI_2)
+                        || keyCode == UInt16(kVK_ANSI_3) || keyCode == UInt16(kVK_ANSI_4)
+                        || keyCode == UInt16(kVK_ANSI_0) || keyCode == UInt16(kVK_ANSI_P)
+                        || keyCode == UInt16(kVK_Delete)
+                }
+                if mods == [.command] {
+                    return keyCode == UInt16(kVK_ANSI_T) || self.numberKeyCodes.contains(keyCode)
+                }
+                return false
+            }()
+            guard isNavigationOrShortcut else { return event }
+
             if let textView = self.panel.firstResponder as? NSTextView, textView.hasMarkedText() {
                 return event
             }
 
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            let list = self.viewModel.filteredItems(from: ClipboardHistoryStore.shared.sortedItems)
+            let list = self.viewModel.displayedItems
 
-            if event.keyCode == UInt16(kVK_Escape) {
+            if keyCode == UInt16(kVK_Escape) {
                 self.hide(restorePreviousApp: true)
                 return nil
             }
 
-            if event.keyCode == UInt16(kVK_Tab) && mods.isEmpty {
+            if keyCode == UInt16(kVK_Tab) && mods.isEmpty {
                 let all = ClipboardFilterMode.allCases
                 if let idx = all.firstIndex(of: self.viewModel.filterMode) {
                     self.viewModel.filterMode = all[(idx + 1) % all.count]
@@ -1582,21 +1731,21 @@ final class ClipboardHistoryPanelController {
                 return nil
             }
 
-            if event.keyCode == UInt16(kVK_DownArrow) {
+            if keyCode == UInt16(kVK_DownArrow) {
                 if !list.isEmpty {
                     self.viewModel.selectedIndex = min(list.count - 1, self.viewModel.selectedIndex + 1)
                 }
                 return nil
             }
 
-            if event.keyCode == UInt16(kVK_UpArrow) {
+            if keyCode == UInt16(kVK_UpArrow) {
                 if !list.isEmpty {
                     self.viewModel.selectedIndex = max(0, self.viewModel.selectedIndex - 1)
                 }
                 return nil
             }
 
-            if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+            if keyCode == UInt16(kVK_Return) || keyCode == UInt16(kVK_ANSI_KeypadEnter) {
                 if self.viewModel.selectedIndex >= 0, self.viewModel.selectedIndex < list.count {
                     let item = list[self.viewModel.selectedIndex]
                     if self.viewModel.collageMode && item.kind == .image {
@@ -1612,7 +1761,7 @@ final class ClipboardHistoryPanelController {
             if mods == [.option] {
                 if self.viewModel.selectedIndex >= 0, self.viewModel.selectedIndex < list.count {
                     let currentItem = list[self.viewModel.selectedIndex]
-                    switch event.keyCode {
+                    switch keyCode {
                     case UInt16(kVK_ANSI_1):
                         ClipboardHistoryStore.shared.setStarTag(.red, for: currentItem.id)
                         return nil
@@ -1633,8 +1782,7 @@ final class ClipboardHistoryPanelController {
                         return nil
                     case UInt16(kVK_Delete):
                         ClipboardHistoryStore.shared.delete(id: currentItem.id)
-                        let updated = self.viewModel.filteredItems(from: ClipboardHistoryStore.shared.sortedItems)
-                        self.viewModel.clampSelection(count: updated.count)
+                        self.viewModel.refreshDisplayedItems(from: ClipboardHistoryStore.shared)
                         return nil
                     default:
                         break
@@ -1642,7 +1790,7 @@ final class ClipboardHistoryPanelController {
                 }
             }
 
-            if mods == [.command] && event.keyCode == UInt16(kVK_ANSI_T) {
+            if mods == [.command] && keyCode == UInt16(kVK_ANSI_T) {
                 if self.viewModel.selectedIndex >= 0, self.viewModel.selectedIndex < list.count {
                     let item = list[self.viewModel.selectedIndex]
                     if item.kind == .text {
@@ -1652,7 +1800,7 @@ final class ClipboardHistoryPanelController {
                 return nil
             }
 
-            if mods == [.command], let idx = self.numberKeyCodes.firstIndex(of: event.keyCode) {
+            if mods == [.command], let idx = self.numberKeyCodes.firstIndex(of: keyCode) {
                 if idx < list.count {
                     self.commitSelection(list[idx], plainTextOnly: false)
                 }
