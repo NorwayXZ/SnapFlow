@@ -160,12 +160,11 @@ enum MagnifierShape: String, CaseIterable {
 }
 
 enum MagnifierStyle: String, CaseIterable {
-    case calloutGlass = "引出镜"
-    case directGlass = "原地镜"
-    case plainLoupe = "无柄镜"
+    case calloutGlass = "引出"
+    case plainLoupe = "原地"
 
     var isCallout: Bool { self == .calloutGlass }
-    var showsHandle: Bool { self == .calloutGlass || self == .directGlass }
+    var showsHandle: Bool { false }
 }
 
 struct AnnotationColorPreset: Identifiable, Equatable {
@@ -667,11 +666,9 @@ struct ScreenshotToolbarView: View {
             if state.activeTool == .magnifier {
                 switch state.magnifierStyle {
                 case .calloutGlass:
-                    detail = "按住圈出想放大的小区域，旁边自动弹出实体放大镜（不挡正文）；拖镜面/手柄可挪到空处，滚轮调倍率"
-                case .directGlass:
-                    detail = "按住直接拉出原地实体放大镜，握住镜片或手柄滑到哪就放大哪 · 滚轮调倍率"
+                    detail = "按住圈出想放大的区域，旁边自动弹出玻璃放大镜（不挡正文）；拖镜面可挪到空处，滚轮调倍率"
                 case .plainLoupe:
-                    detail = "按住直接拉出无柄光学玻璃镜，滑到哪就放大哪 · 滚轮可无级调倍率"
+                    detail = "按住直接拉出原地玻璃放大镜，拖到哪就放大哪 · 滚轮可无级调倍率"
                 }
             } else {
                 detail = state.activeTool.plainDescription
@@ -912,20 +909,10 @@ struct ScreenshotToolbarView: View {
 
                 HStack(spacing: 2) {
                     ForEach(MagnifierStyle.allCases, id: \.self) { style in
-                        let sym: String = {
-                            switch style {
-                            case .calloutGlass: return "plus.magnifyingglass"
-                            case .directGlass: return "magnifyingglass"
-                            case .plainLoupe: return "scope"
-                            }
-                        }()
-                        let help: String = {
-                            switch style {
-                            case .calloutGlass: return "圈一个小地方，旁边弹出实体玻璃放大镜（不挡正文阅读）"
-                            case .directGlass: return "带手柄的实体放大镜，直接盖在细节上方"
-                            case .plainLoupe: return "无手柄极简光学镜片，直接盖在细节上方"
-                            }
-                        }()
+                        let sym: String = (style == .calloutGlass) ? "plus.magnifyingglass" : "scope"
+                        let help: String = (style == .calloutGlass)
+                            ? "圈一个小地方，旁边弹出玻璃放大镜（不挡正文阅读）"
+                            : "直接盖在细节上方原地放大"
                         ToolbarSegmentedPill(
                             symbol: sym,
                             title: style.rawValue,
@@ -3039,14 +3026,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
     ) -> NSPoint {
         let hw = lensHalfSize.width
         let hh = lensHalfSize.height
-        // Reserve extra bottom-right breathing room for the sleek magnifying glass handle so it never clips!
-        let handlePad = min(46, min(hw, hh) * 0.58)
-        let safe = NSRect(
-            x: sel.minX + 10,
-            y: sel.minY + 10 + handlePad,
-            width: max(40, sel.width - 20 - handlePad),
-            height: max(40, sel.height - 20 - handlePad)
-        )
+        let safe = sel.insetBy(dx: 10, dy: 10)
         let dx = sourceHalfSize.width + hw + 30
         let dy = sourceHalfSize.height + hh + 18
         let candidates: [NSPoint] = [
