@@ -97,7 +97,7 @@ enum AnnotationTool: String, CaseIterable, Identifiable {
         case .step: return "点击画面自动标出 ① ② ③ 步骤号"
         case .highlight: return "半透明荧光笔，像划重点一样"
         case .spotlight: return "框内保持明亮，框外自动压暗"
-        case .magnifier: return "把真·玻璃放大镜放上去，拖到哪就放大哪（滚轮可调倍率）"
+        case .magnifier: return "圈出细节，旁边弹出实体玻璃放大镜，不挡正文阅读（滚轮调倍率）"
         }
     }
 
@@ -160,12 +160,12 @@ enum MagnifierShape: String, CaseIterable {
 }
 
 enum MagnifierStyle: String, CaseIterable {
-    case handled = "放大镜"
-    case loupe = "无柄"
-    case callout = "引线"
+    case calloutGlass = "引出镜"
+    case directGlass = "原地镜"
+    case plainLoupe = "无柄镜"
 
-    var isCallout: Bool { self == .callout }
-    var showsHandle: Bool { self == .handled }
+    var isCallout: Bool { self == .calloutGlass }
+    var showsHandle: Bool { self == .calloutGlass || self == .directGlass }
 }
 
 struct AnnotationColorPreset: Identifiable, Equatable {
@@ -197,7 +197,7 @@ struct StrokeAnnotation {
     var mosaicShape: MosaicDrawShape = .rectangle
     var mosaicTier: Int = 1
     var magnifierShape: MagnifierShape = .circle
-    var magnifierStyle: MagnifierStyle = .handled
+    var magnifierStyle: MagnifierStyle = .calloutGlass
     var magnifierSourceCenter: NSPoint = .zero
     var magnifierLensCenter: NSPoint = .zero
     var magnifierLensHalfSize: NSSize = NSSize(width: 72, height: 72)
@@ -267,7 +267,7 @@ final class ScreenshotToolbarState: ObservableObject {
     @Published var mosaicStyle: MosaicBrushStyle = .pixelate
     @Published var mosaicShape: MosaicDrawShape = .rectangle
     @Published var magnifierShape: MagnifierShape = .circle
-    @Published var magnifierStyle: MagnifierStyle = .handled
+    @Published var magnifierStyle: MagnifierStyle = .calloutGlass
     @Published var canUndo: Bool = false
     @Published var canRedo: Bool = false
     @Published var roundedShadowEnabled: Bool = AppSettings.shared.screenshotRoundedShadow
@@ -666,12 +666,12 @@ struct ScreenshotToolbarView: View {
             let detail: String
             if state.activeTool == .magnifier {
                 switch state.magnifierStyle {
-                case .handled:
-                    detail = "按住直接拉出任意大小的实体放大镜，握住镜片或手柄滑到哪就放大哪 · 滚轮调倍率"
-                case .loupe:
+                case .calloutGlass:
+                    detail = "按住圈出想放大的小区域，旁边自动弹出实体放大镜（不挡正文）；拖镜面/手柄可挪到空处，滚轮调倍率"
+                case .directGlass:
+                    detail = "按住直接拉出原地实体放大镜，握住镜片或手柄滑到哪就放大哪 · 滚轮调倍率"
+                case .plainLoupe:
                     detail = "按住直接拉出无柄光学玻璃镜，滑到哪就放大哪 · 滚轮可无级调倍率"
-                case .callout:
-                    detail = "按住拉出任意大小的取景圈/框，自动在旁边弹出放大镜 · 橙点改取景，蓝点调倍率"
                 }
             } else {
                 detail = state.activeTool.plainDescription
@@ -914,16 +914,16 @@ struct ScreenshotToolbarView: View {
                     ForEach(MagnifierStyle.allCases, id: \.self) { style in
                         let sym: String = {
                             switch style {
-                            case .handled: return "magnifyingglass"
-                            case .loupe: return "scope"
-                            case .callout: return "line.diagonal"
+                            case .calloutGlass: return "plus.magnifyingglass"
+                            case .directGlass: return "magnifyingglass"
+                            case .plainLoupe: return "scope"
                             }
                         }()
                         let help: String = {
                             switch style {
-                            case .handled: return "带金属手柄的实体玻璃放大镜，放到哪就放大哪"
-                            case .loupe: return "无手柄的极简光学镜片，放到哪就放大哪"
-                            case .callout: return "带引线的侧边放大镜，适合角落小图标"
+                            case .calloutGlass: return "圈一个小地方，旁边弹出实体玻璃放大镜（不挡正文阅读）"
+                            case .directGlass: return "带手柄的实体放大镜，直接盖在细节上方"
+                            case .plainLoupe: return "无手柄极简光学镜片，直接盖在细节上方"
                             }
                         }()
                         ToolbarSegmentedPill(
@@ -2961,10 +2961,11 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         let rawHH = hh0 * item.magnifierZoom
         let selW = selectionRect?.width ?? bounds.width
         let selH = selectionRect?.height ?? bounds.height
-        let maxHW = max(72, min(190, selW * 0.34))
-        let maxHH = max(60, min(160, selH * 0.40))
+        // Keep popped-out magnifying glass + sleek handle comfortably inside selection without clipping or overwhelming the text!
+        let maxHW = max(62, min(145, selW * 0.28))
+        let maxHH = max(54, min(128, selH * 0.34))
         let scale = min(1.0, min(maxHW / max(1, rawHW), maxHH / max(1, rawHH)))
-        return max(1.1, item.magnifierZoom * scale)
+        return max(1.12, item.magnifierZoom * scale)
     }
 
     private func magnifierLensRect(for item: StrokeAnnotation) -> NSRect {
@@ -3036,18 +3037,25 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         lensHalfSize: NSSize,
         in sel: NSRect
     ) -> NSPoint {
-        let safe = sel.insetBy(dx: 8, dy: 8)
         let hw = lensHalfSize.width
         let hh = lensHalfSize.height
-        let dx = sourceHalfSize.width + hw + 28
-        let dy = sourceHalfSize.height + hh + 20
+        // Reserve extra bottom-right breathing room for the sleek magnifying glass handle so it never clips!
+        let handlePad = min(46, min(hw, hh) * 0.58)
+        let safe = NSRect(
+            x: sel.minX + 10,
+            y: sel.minY + 10 + handlePad,
+            width: max(40, sel.width - 20 - handlePad),
+            height: max(40, sel.height - 20 - handlePad)
+        )
+        let dx = sourceHalfSize.width + hw + 30
+        let dy = sourceHalfSize.height + hh + 18
         let candidates: [NSPoint] = [
+            NSPoint(x: source.x + dx, y: source.y + dy * 0.35),
+            NSPoint(x: source.x - dx, y: source.y + dy * 0.35),
             NSPoint(x: source.x + dx, y: source.y + dy),
             NSPoint(x: source.x - dx, y: source.y + dy),
-            NSPoint(x: source.x + dx, y: source.y - dy),
-            NSPoint(x: source.x - dx, y: source.y - dy),
-            NSPoint(x: source.x + dx, y: source.y),
-            NSPoint(x: source.x - dx, y: source.y),
+            NSPoint(x: source.x + dx, y: source.y - dy * 0.6),
+            NSPoint(x: source.x - dx, y: source.y - dy * 0.6),
             NSPoint(x: source.x, y: source.y + dy),
             NSPoint(x: source.x, y: source.y - dy)
         ]
@@ -3057,12 +3065,12 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 return c
             }
         }
-        let minX = min(sel.maxX - hw - 6, sel.minX + hw + 6)
-        let maxX = max(sel.minX + hw + 6, sel.maxX - hw - 6)
-        let minY = min(sel.maxY - hh - 6, sel.minY + hh + 6)
-        let maxY = max(sel.minY + hh + 6, sel.maxY - hh - 6)
+        let minX = min(safe.maxX - hw, safe.minX + hw)
+        let maxX = max(safe.minX + hw, safe.maxX - hw)
+        let minY = min(safe.maxY - hh, safe.minY + hh)
+        let maxY = max(safe.minY + hh, safe.maxY - hh)
         let fallbackX = (source.x > sel.midX) ? (source.x - dx) : (source.x + dx)
-        let fallbackY = (source.y > sel.midY) ? (source.y - dy) : (source.y + dy)
+        let fallbackY = (source.y > sel.midY) ? (source.y - dy * 0.5) : (source.y + dy * 0.5)
         return NSPoint(
             x: max(minX, min(maxX, fallbackX)),
             y: max(minY, min(maxY, fallbackY))
@@ -3220,6 +3228,95 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
     }
 
+    private func opticalTangentPair(
+        srcCenter: NSPoint,
+        srcRect: NSRect,
+        lensCenter: NSPoint,
+        lensRect: NSRect,
+        shape: MagnifierShape
+    ) -> (a1: NSPoint, a2: NSPoint, b1: NSPoint, b2: NSPoint)? {
+        let dx = lensCenter.x - srcCenter.x
+        let dy = lensCenter.y - srcCenter.y
+        let d = hypot(dx, dy)
+        guard d > 8 else { return nil }
+
+        switch shape {
+        case .circle:
+            let r1 = srcRect.width * 0.5
+            let r2 = lensRect.width * 0.5
+            guard d > abs(r2 - r1) + 4 else { return nil }
+            let theta = atan2(dy, dx)
+            let cosPhi = max(-0.992, min(0.992, (r1 - r2) / d))
+            let phi = acos(cosPhi)
+            let angA = theta + phi
+            let angB = theta - phi
+            let a1 = NSPoint(x: srcCenter.x + cos(angA) * r1, y: srcCenter.y + sin(angA) * r1)
+            let a2 = NSPoint(x: lensCenter.x + cos(angA) * r2, y: lensCenter.y + sin(angA) * r2)
+            let b1 = NSPoint(x: srcCenter.x + cos(angB) * r1, y: srcCenter.y + sin(angB) * r1)
+            let b2 = NSPoint(x: lensCenter.x + cos(angB) * r2, y: lensCenter.y + sin(angB) * r2)
+            return (a1, a2, b1, b2)
+
+        case .roundedRect:
+            // Pick silhouette extreme corners perpendicular to the source->lens axis so the projection beam never cuts across either box
+            let ux = dx / d
+            let uy = dy / d
+            let px = -uy
+            let py = ux
+            let srcInset = min(4, min(srcRect.width, srcRect.height) * 0.12)
+            let lensInset = min(6, min(lensRect.width, lensRect.height) * 0.12)
+            let sr = srcRect.insetBy(dx: srcInset, dy: srcInset)
+            let lr = lensRect.insetBy(dx: lensInset, dy: lensInset)
+
+            let srcCorners = [
+                NSPoint(x: sr.minX, y: sr.minY),
+                NSPoint(x: sr.maxX, y: sr.minY),
+                NSPoint(x: sr.maxX, y: sr.maxY),
+                NSPoint(x: sr.minX, y: sr.maxY)
+            ]
+            let lensCorners = [
+                NSPoint(x: lr.minX, y: lr.minY),
+                NSPoint(x: lr.maxX, y: lr.minY),
+                NSPoint(x: lr.maxX, y: lr.maxY),
+                NSPoint(x: lr.minX, y: lr.maxY)
+            ]
+
+            // Sort by perpendicular projection; break ties toward the facing side
+            let a1 = srcCorners.max {
+                let p0 = ($0.x - srcCenter.x) * px + ($0.y - srcCenter.y) * py
+                let p1 = ($1.x - srcCenter.x) * px + ($1.y - srcCenter.y) * py
+                if abs(p0 - p1) > 0.5 { return p0 < p1 }
+                let u0 = ($0.x - srcCenter.x) * ux + ($0.y - srcCenter.y) * uy
+                let u1 = ($1.x - srcCenter.x) * ux + ($1.y - srcCenter.y) * uy
+                return u0 < u1
+            }!
+            let b1 = srcCorners.min {
+                let p0 = ($0.x - srcCenter.x) * px + ($0.y - srcCenter.y) * py
+                let p1 = ($1.x - srcCenter.x) * px + ($1.y - srcCenter.y) * py
+                if abs(p0 - p1) > 0.5 { return p0 < p1 }
+                let u0 = ($0.x - srcCenter.x) * ux + ($0.y - srcCenter.y) * uy
+                let u1 = ($1.x - srcCenter.x) * ux + ($1.y - srcCenter.y) * uy
+                return u0 > u1
+            }!
+            let a2 = lensCorners.max {
+                let p0 = ($0.x - lensCenter.x) * px + ($0.y - lensCenter.y) * py
+                let p1 = ($1.x - lensCenter.x) * px + ($1.y - lensCenter.y) * py
+                if abs(p0 - p1) > 0.5 { return p0 < p1 }
+                let u0 = ($0.x - lensCenter.x) * ux + ($0.y - lensCenter.y) * uy
+                let u1 = ($1.x - lensCenter.x) * ux + ($1.y - lensCenter.y) * uy
+                return u0 > u1
+            }!
+            let b2 = lensCorners.min {
+                let p0 = ($0.x - lensCenter.x) * px + ($0.y - lensCenter.y) * py
+                let p1 = ($1.x - lensCenter.x) * px + ($1.y - lensCenter.y) * py
+                if abs(p0 - p1) > 0.5 { return p0 < p1 }
+                let u0 = ($0.x - lensCenter.x) * ux + ($0.y - lensCenter.y) * uy
+                let u1 = ($1.x - lensCenter.x) * ux + ($1.y - lensCenter.y) * uy
+                return u0 < u1
+            }!
+            return (a1, a2, b1, b2)
+        }
+    }
+
     private func drawMagnifierAnnotation(_ item: StrokeAnnotation, in ctx: CGContext) {
         let srcRect = magnifierSourceRect(for: item)
         let lensRect = magnifierLensRect(for: item)
@@ -3228,77 +3325,88 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
             item.magnifierLensCenter.x - item.magnifierSourceCenter.x,
             item.magnifierLensCenter.y - item.magnifierSourceCenter.y
         )
-        let showCallout = item.magnifierStyle.isCallout && centerDist > 3.5
+        let showCallout = item.magnifierStyle.isCallout && centerDist > 6.0
+        let cs = CGColorSpaceCreateDeviceRGB()
 
-        // 1. Optional machined handle (drawn behind bezel) OR callout source ring + leader line
-        if item.magnifierStyle.showsHandle {
-            drawMagnifierHandle(for: item, lensRect: lensRect, in: ctx)
-        }
-
+        // 1. Optical projection light cone + dual external tangent rays + delicate source focus ring (keeps full text readable!)
         if showCallout {
             let srcPath = magnifierPath(for: srcRect, shape: item.magnifierShape)
-            let srcHalf = NSSize(width: srcRect.width * 0.5, height: srcRect.height * 0.5)
-            let lensHalf = NSSize(width: lensRect.width * 0.5, height: lensRect.height * 0.5)
 
-            let pFrom = shapeBoundaryPoint(
-                from: item.magnifierSourceCenter,
-                toward: item.magnifierLensCenter,
-                halfSize: srcHalf,
+            if let tangents = opticalTangentPair(
+                srcCenter: item.magnifierSourceCenter,
+                srcRect: srcRect,
+                lensCenter: item.magnifierLensCenter,
+                lensRect: lensRect,
                 shape: item.magnifierShape
-            )
-            let pTo = shapeBoundaryPoint(
-                from: item.magnifierLensCenter,
-                toward: item.magnifierSourceCenter,
-                halfSize: lensHalf,
-                shape: item.magnifierShape
-            )
+            ) {
+                let conePath = CGMutablePath()
+                conePath.move(to: tangents.a1)
+                conePath.addLine(to: tangents.a2)
+                conePath.addLine(to: tangents.b2)
+                conePath.addLine(to: tangents.b1)
+                conePath.closeSubpath()
 
-            let srcEdgeDist = hypot(pFrom.x - item.magnifierSourceCenter.x, pFrom.y - item.magnifierSourceCenter.y)
-            let lensEdgeDist = hypot(pTo.x - item.magnifierLensCenter.x, pTo.y - item.magnifierLensCenter.y)
+                // Feather-light translucent optical projection beam (100% readable text underneath!)
+                ctx.saveGState()
+                ctx.addPath(conePath)
+                ctx.clip()
+                if let beamGrad = CGGradient(
+                    colorsSpace: cs,
+                    colors: [
+                        NSColor(srgbRed: 0.35, green: 0.62, blue: 0.96, alpha: 0.14).cgColor,
+                        NSColor(srgbRed: 0.62, green: 0.78, blue: 0.98, alpha: 0.04).cgColor
+                    ] as CFArray,
+                    locations: [0.0, 1.0]
+                ) {
+                    ctx.drawLinearGradient(
+                        beamGrad,
+                        start: item.magnifierSourceCenter,
+                        end: item.magnifierLensCenter,
+                        options: []
+                    )
+                }
+                ctx.restoreGState()
 
+                // Two crisp outer tangent projection lines (white halo + cool metallic-blue core)
+                ctx.saveGState()
+                ctx.setLineCap(.round)
+                ctx.move(to: tangents.a1); ctx.addLine(to: tangents.a2)
+                ctx.move(to: tangents.b1); ctx.addLine(to: tangents.b2)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.75).cgColor)
+                ctx.setLineWidth(2.4)
+                ctx.strokePath()
+
+                ctx.move(to: tangents.a1); ctx.addLine(to: tangents.a2)
+                ctx.move(to: tangents.b1); ctx.addLine(to: tangents.b2)
+                ctx.setStrokeColor(NSColor(srgbRed: 0.24, green: 0.56, blue: 0.95, alpha: 0.68).cgColor)
+                ctx.setLineWidth(1.25)
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
+            // Delicate, clean source focus circle/box that never obscures the original text
             ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 5, color: NSColor.black.withAlphaComponent(0.30).cgColor)
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 4, color: NSColor.black.withAlphaComponent(0.24).cgColor)
             ctx.addPath(srcPath)
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.06).cgColor)
+            ctx.setFillColor(NSColor(srgbRed: 0.26, green: 0.60, blue: 0.98, alpha: 0.05).cgColor)
             ctx.fillPath()
             ctx.addPath(srcPath)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
             ctx.setLineWidth(2.6)
             ctx.strokePath()
             ctx.restoreGState()
 
             ctx.saveGState()
             ctx.addPath(srcPath)
-            ctx.setStrokeColor(NSColor(srgbRed: 0.24, green: 0.56, blue: 0.96, alpha: 0.92).cgColor)
-            ctx.setLineWidth(1.3)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.22, green: 0.56, blue: 0.96, alpha: 0.92).cgColor)
+            ctx.setLineWidth(1.45)
             ctx.strokePath()
             ctx.restoreGState()
+        }
 
-            if centerDist > srcEdgeDist + lensEdgeDist + 2 {
-                ctx.saveGState()
-                ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 5, color: NSColor.black.withAlphaComponent(0.32).cgColor)
-                ctx.move(to: pFrom)
-                ctx.addLine(to: pTo)
-                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-                ctx.setLineWidth(3.4)
-                ctx.strokePath()
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                ctx.move(to: pFrom)
-                ctx.addLine(to: pTo)
-                ctx.setStrokeColor(NSColor(srgbRed: 0.24, green: 0.56, blue: 0.96, alpha: 0.92).cgColor)
-                ctx.setLineWidth(1.6)
-                ctx.strokePath()
-
-                let beadRect = NSRect(x: pFrom.x - 3.4, y: pFrom.y - 3.4, width: 6.8, height: 6.8)
-                ctx.setFillColor(NSColor(srgbRed: 0.24, green: 0.56, blue: 0.96, alpha: 1.0).cgColor)
-                ctx.fillEllipse(in: beadRect)
-                ctx.setStrokeColor(NSColor.white.cgColor)
-                ctx.setLineWidth(1.2)
-                ctx.strokeEllipse(in: beadRect)
-                ctx.restoreGState()
-            }
+        // 2. Machined sleek metallic handle (drawn cleanly behind the elevated glass bezel!)
+        if item.magnifierStyle.showsHandle {
+            drawMagnifierHandle(for: item, lensRect: lensRect, in: ctx)
         }
 
         // 2. Realistic dual elevation shadow (wide ambient lift + crisp contact depth)
@@ -3333,8 +3441,6 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         let cRight = max(0, min(imgW, pxRight))
         let cTop = max(0, min(imgH, pxTop))
         let cBottom = max(0, min(imgH, pxBottom))
-
-        let cs = CGColorSpaceCreateDeviceRGB()
 
         ctx.saveGState()
         ctx.addPath(lensPath)
