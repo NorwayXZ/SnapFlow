@@ -3328,7 +3328,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
         let showCallout = item.magnifierStyle.isCallout && centerDist > 6.0
         let cs = CGColorSpaceCreateDeviceRGB()
 
-        // 1. Optical projection light cone + dual external tangent rays + delicate source focus ring (keeps full text readable!)
+        // 1. Clean dual external tangent lines + crisp transparent source focus ring (zero blue fill/shading!)
         if showCallout {
             let srcPath = magnifierPath(for: srcRect, shape: item.magnifierShape)
 
@@ -3339,35 +3339,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
                 lensRect: lensRect,
                 shape: item.magnifierShape
             ) {
-                let conePath = CGMutablePath()
-                conePath.move(to: tangents.a1)
-                conePath.addLine(to: tangents.a2)
-                conePath.addLine(to: tangents.b2)
-                conePath.addLine(to: tangents.b1)
-                conePath.closeSubpath()
-
-                // Feather-light translucent optical projection beam (100% readable text underneath!)
-                ctx.saveGState()
-                ctx.addPath(conePath)
-                ctx.clip()
-                if let beamGrad = CGGradient(
-                    colorsSpace: cs,
-                    colors: [
-                        NSColor(srgbRed: 0.35, green: 0.62, blue: 0.96, alpha: 0.14).cgColor,
-                        NSColor(srgbRed: 0.62, green: 0.78, blue: 0.98, alpha: 0.04).cgColor
-                    ] as CFArray,
-                    locations: [0.0, 1.0]
-                ) {
-                    ctx.drawLinearGradient(
-                        beamGrad,
-                        start: item.magnifierSourceCenter,
-                        end: item.magnifierLensCenter,
-                        options: []
-                    )
-                }
-                ctx.restoreGState()
-
-                // Two crisp outer tangent projection lines (white halo + cool metallic-blue core)
+                // Two crisp outer tangent lines (subtle white halo + clean thin core, completely transparent between lines)
                 ctx.saveGState()
                 ctx.setLineCap(.round)
                 ctx.move(to: tangents.a1); ctx.addLine(to: tangents.a2)
@@ -3378,18 +3350,15 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
 
                 ctx.move(to: tangents.a1); ctx.addLine(to: tangents.a2)
                 ctx.move(to: tangents.b1); ctx.addLine(to: tangents.b2)
-                ctx.setStrokeColor(NSColor(srgbRed: 0.24, green: 0.56, blue: 0.95, alpha: 0.68).cgColor)
+                ctx.setStrokeColor(NSColor(srgbRed: 0.42, green: 0.48, blue: 0.58, alpha: 0.68).cgColor)
                 ctx.setLineWidth(1.25)
                 ctx.strokePath()
                 ctx.restoreGState()
             }
 
-            // Delicate, clean source focus circle/box that never obscures the original text
+            // Crisp, completely transparent source focus circle/box matching the machined silver-slate lens bezel
             ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 4, color: NSColor.black.withAlphaComponent(0.24).cgColor)
-            ctx.addPath(srcPath)
-            ctx.setFillColor(NSColor(srgbRed: 0.26, green: 0.60, blue: 0.98, alpha: 0.05).cgColor)
-            ctx.fillPath()
+            ctx.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: NSColor.black.withAlphaComponent(0.20).cgColor)
             ctx.addPath(srcPath)
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.92).cgColor)
             ctx.setLineWidth(2.6)
@@ -3398,7 +3367,7 @@ final class ScreenshotCanvasView: NSView, NSTextFieldDelegate {
 
             ctx.saveGState()
             ctx.addPath(srcPath)
-            ctx.setStrokeColor(NSColor(srgbRed: 0.22, green: 0.56, blue: 0.96, alpha: 0.92).cgColor)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.36, green: 0.42, blue: 0.52, alpha: 0.88).cgColor)
             ctx.setLineWidth(1.45)
             ctx.strokePath()
             ctx.restoreGState()
