@@ -76,38 +76,64 @@ final class ClipboardPanelViewModel: ObservableObject {
     @Published var searchText: String = "" {
         didSet {
             guard searchText != oldValue else { return }
+            lastSelectionWasHover = false
             if selectedIndex != 0 { selectedIndex = 0 }
             if confirmClear { confirmClear = false }
             if starPickerItemID != nil { starPickerItemID = nil }
             recomputeDisplayedItemsSilently(from: .shared)
+            scrollToTopTrigger &+= 1
         }
     }
     @Published var filterMode: ClipboardFilterMode = .all {
         didSet {
             guard filterMode != oldValue else { return }
+            lastSelectionWasHover = false
             if selectedIndex != 0 { selectedIndex = 0 }
             if confirmClear { confirmClear = false }
             if starPickerItemID != nil { starPickerItemID = nil }
             recomputeDisplayedItemsSilently(from: .shared)
+            scrollToTopTrigger &+= 1
         }
     }
     @Published var starFilter: StarFilterSelection = .none {
         didSet {
             guard starFilter != oldValue else { return }
+            lastSelectionWasHover = false
             if selectedIndex != 0 { selectedIndex = 0 }
             if confirmClear { confirmClear = false }
             if starPickerItemID != nil { starPickerItemID = nil }
             recomputeDisplayedItemsSilently(from: .shared)
+            scrollToTopTrigger &+= 1
         }
     }
     @Published var selectedIndex: Int = 0
+    @Published var keyboardScrollTrigger: Int = 0
+    @Published var scrollToTopTrigger: Int = 0
     @Published var autoPasteEnabled: Bool = AppSettings.shared.clipboardAutoPaste
     @Published var confirmClear: Bool = false
     @Published var starPickerItemID: UUID? = nil
     @Published var focusTrigger: Int = 0
     @Published var collageMode: Bool = false
     @Published var collageSelectedIDs: [UUID] = []
+    private(set) var lastSelectionWasHover: Bool = false
     private(set) var displayedItems: [ClipboardItem] = []
+
+    func selectByHover(_ index: Int) {
+        guard selectedIndex != index else { return }
+        lastSelectionWasHover = true
+        selectedIndex = index
+        if starPickerItemID != nil {
+            starPickerItemID = nil
+        }
+    }
+
+    func selectByKeyboard(_ index: Int) {
+        lastSelectionWasHover = false
+        if selectedIndex != index {
+            selectedIndex = index
+        }
+        keyboardScrollTrigger &+= 1
+    }
 
     func toggleCollageSelection(for id: UUID) {
         if let idx = collageSelectedIDs.firstIndex(of: id) {
@@ -567,7 +593,7 @@ struct ClipboardHistoryView: View {
             onHighlightChanged(selectedItem, true)
         }
         .onChange(of: vm.selectedIndex) { _, _ in
-            onHighlightChanged(selectedItem, true)
+            onHighlightChanged(selectedItem, !vm.lastSelectionWasHover)
         }
         .onChange(of: store.items) { _, _ in
             vm.refreshDisplayedItems(from: store)
@@ -837,12 +863,18 @@ struct ClipboardHistoryView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                     }
-                    .onChange(of: vm.selectedIndex) { _, newIdx in
+                    .onChange(of: vm.keyboardScrollTrigger) { _, _ in
                         let currentList = displayedItems
-                        if newIdx >= 0, newIdx < currentList.count {
-                            withAnimation(.easeOut(duration: 0.1)) {
-                                proxy.scrollTo(currentList[newIdx].id, anchor: .center)
+                        let idx = vm.selectedIndex
+                        if idx >= 0, idx < currentList.count {
+                            withAnimation(.easeOut(duration: 0.08)) {
+                                proxy.scrollTo(currentList[idx].id)
                             }
+                        }
+                    }
+                    .onChange(of: vm.scrollToTopTrigger) { _, _ in
+                        if let first = displayedItems.first {
+                            proxy.scrollTo(first.id, anchor: .top)
                         }
                     }
                 }
@@ -1078,10 +1110,7 @@ struct ClipboardHistoryView: View {
         )
         .onHover { hovering in
             if hovering {
-                if vm.selectedIndex != index {
-                    vm.selectedIndex = index
-                    vm.starPickerItemID = nil
-                }
+                vm.selectByHover(index)
             }
         }
         .onTapGesture {
@@ -1443,6 +1472,7 @@ final class ClipboardHistoryPanelController {
         updateSidePreview(for: viewModel.displayedItems.first)
 
         DispatchQueue.main.async { [weak self] in
+            self?.viewModel.scrollToTopTrigger &+= 1
             self?.viewModel.focusTrigger += 1
         }
     }
@@ -1482,14 +1512,14 @@ final class ClipboardHistoryPanelController {
             return
         }
 
-        // Debounce side preview panel relayout & async image decode briefly while user types rapidly in search bar
+        // Debounce side preview panel relayout & async image decode briefly while typing or fast-hovering/scrolling
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 self?.updateSidePreview(for: item)
             }
         }
         previewDebounceWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
     }
 
     private func updateSidePreview(for item: ClipboardItem?) {
@@ -1733,14 +1763,14 @@ final class ClipboardHistoryPanelController {
 
             if keyCode == UInt16(kVK_DownArrow) {
                 if !list.isEmpty {
-                    self.viewModel.selectedIndex = min(list.count - 1, self.viewModel.selectedIndex + 1)
+                    self.viewModel.selectByKeyboard(min(list.count - 1, self.viewModel.selectedIndex + 1))
                 }
                 return nil
             }
 
             if keyCode == UInt16(kVK_UpArrow) {
                 if !list.isEmpty {
-                    self.viewModel.selectedIndex = max(0, self.viewModel.selectedIndex - 1)
+                    self.viewModel.selectByKeyboard(max(0, self.viewModel.selectedIndex - 1))
                 }
                 return nil
             }
