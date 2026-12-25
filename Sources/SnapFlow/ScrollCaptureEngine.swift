@@ -663,6 +663,15 @@ private struct ScrollCancelCircleButton: View {
     }
 }
 
+private struct ScrollCapsuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
 private struct ScrollPrimaryCopyButton: View {
     let action: () -> Void
     @State private var isHovered: Bool = false
@@ -703,8 +712,52 @@ private struct ScrollPrimaryCopyButton: View {
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ScrollCapsuleButtonStyle())
         .help("结束并复制长截图（Enter）")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct ScrollPrimaryOCRButton: View {
+    let action: () -> Void
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                Image(systemName: "text.viewfinder")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("识字")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(
+                LinearGradient(
+                    colors: isHovered
+                        ? [Color(red: 0.22, green: 0.61, blue: 1.00), Color(red: 0.11, green: 0.50, blue: 0.96)]
+                        : [Color(red: 0.16, green: 0.56, blue: 0.98), Color(red: 0.08, green: 0.45, blue: 0.92)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Color(red: 0.08, green: 0.44, blue: 0.90).opacity(isHovered ? 0.36 : 0.18), radius: isHovered ? 5 : 2.5, y: 1.5)
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ScrollCapsuleButtonStyle())
+        .help("离线提取长截图里的文字")
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovered = hovering
@@ -765,7 +818,6 @@ struct ScrollControlBarView: View {
                 .padding(.horizontal, 2)
 
             ScrollHoverActionButton(symbol: "pin", label: "贴桌面", helpText: "把长截图钉在桌面最上层", action: onPinDone)
-            ScrollHoverActionButton(symbol: "text.viewfinder", label: "识字", helpText: "离线提取长截图里的文字", action: onOCRDone)
             ScrollHoverActionButton(symbol: "square.and.arrow.down", label: "保存", helpText: "保存长截图 PNG 到默认文件夹", action: onSaveDone)
 
             Rectangle()
@@ -775,6 +827,7 @@ struct ScrollControlBarView: View {
 
             ScrollCancelCircleButton(action: onCancel)
             ScrollPrimaryCopyButton(action: onCopyDone)
+            ScrollPrimaryOCRButton(action: onOCRDone)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)

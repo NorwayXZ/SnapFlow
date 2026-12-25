@@ -496,6 +496,15 @@ private struct ToolbarCancelButton: View {
     }
 }
 
+private struct ToolbarCapsuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
 private struct ToolbarPrimaryCopyButton: View {
     let hint: ToolbarHoverHint
     @Binding var hoveredHint: ToolbarHoverHint?
@@ -540,8 +549,67 @@ private struct ToolbarPrimaryCopyButton: View {
             .scaleEffect(isHovered ? 1.03 : 1.0)
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ToolbarCapsuleButtonStyle())
         .help("复制截图到剪贴板（Enter）")
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+            if hovering {
+                hoveredHint = hint
+            } else if hoveredHint == hint {
+                hoveredHint = nil
+            }
+        }
+    }
+}
+
+private struct ToolbarPrimaryOCRButton: View {
+    let hint: ToolbarHoverHint
+    @Binding var hoveredHint: ToolbarHoverHint?
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "text.viewfinder")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("识字")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("O")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11.5)
+            .frame(height: 32)
+            .background(
+                LinearGradient(
+                    colors: isHovered
+                        ? [Color(red: 0.22, green: 0.61, blue: 1.00), Color(red: 0.11, green: 0.50, blue: 0.96)]
+                        : [Color(red: 0.16, green: 0.56, blue: 0.98), Color(red: 0.08, green: 0.45, blue: 0.92)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Color(red: 0.08, green: 0.44, blue: 0.90).opacity(isHovered ? 0.40 : 0.22), radius: isHovered ? 6 : 3, y: 1.5)
+            .scaleEffect(isHovered ? 1.03 : 1.0)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ToolbarCapsuleButtonStyle())
+        .help("离线识别图中文字或二维码（O）")
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovered = hovering
@@ -971,14 +1039,6 @@ struct ScreenshotToolbarView: View {
                 action: onPin
             )
             ToolbarActionTile(
-                symbol: "text.viewfinder",
-                label: "识字",
-                hint: ToolbarHoverHint(title: "识字", detail: "离线提取图片里的文字和二维码", shortcut: "O"),
-                helpText: "离线识别图中文字或二维码（O）",
-                hoveredHint: $hoveredHint,
-                action: onOCR
-            )
-            ToolbarActionTile(
                 symbol: "translate",
                 label: "翻译",
                 hint: ToolbarHoverHint(title: "翻译", detail: "自动识别图里外语并翻译成中文", shortcut: "T"),
@@ -1033,7 +1093,7 @@ struct ScreenshotToolbarView: View {
 
             barDivider
 
-            // Group 3: Dismiss + Single Prominent Primary Action (Trailing)
+            // Group 3: Dismiss + Trailing Primary Actions (Copy + Rightmost OCR)
             HStack(spacing: 6) {
                 ToolbarCancelButton(
                     hint: ToolbarHoverHint(title: "取消", detail: "放弃本次截图并退出", shortcut: "Esc"),
@@ -1044,6 +1104,11 @@ struct ScreenshotToolbarView: View {
                     hint: ToolbarHoverHint(title: "复制截图", detail: "写入剪贴板，随时 ⌘V 粘贴", shortcut: "Enter"),
                     hoveredHint: $hoveredHint,
                     action: onConfirmCopy
+                )
+                ToolbarPrimaryOCRButton(
+                    hint: ToolbarHoverHint(title: "识字", detail: "离线提取图片里的文字和二维码", shortcut: "O"),
+                    hoveredHint: $hoveredHint,
+                    action: onOCR
                 )
             }
             .padding(.leading, 2)
